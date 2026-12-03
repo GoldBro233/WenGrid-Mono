@@ -1028,15 +1028,20 @@ def build_web(weight: str) -> str:
 # ---------------------------------------------------------------- release archives
 
 
-def package() -> None:
-    groups = {
-        f"WenGridMono-{VERSION}": [DEFAULT.collection(w) for w in WEIGHTS],
-        f"WenGridMonoCondensed-{VERSION}": [
-            series.collection(w) for series in SERIES.values() if series.width for w in WEIGHTS
-        ],
-        f"WenGridMonoRounded-{VERSION}": [SERIES["rounded"].collection(w) for w in WEIGHTS],
-        f"WenGridMonoWeb-{VERSION}": sorted(WEB_DIR.glob("*.css")) + sorted(WEB_DIR.glob("*.woff2")),
+def package(keys: list[str]) -> None:
+    """Zip the collections of the series `keys`, plus the web fonts when the default series is one."""
+    archives = {
+        "WenGridMono": ["default"],
+        "WenGridMonoCondensed": [series.key for series in SERIES.values() if series.width],
+        "WenGridMonoRounded": ["rounded"],
     }
+    groups = {
+        f"{archive}-{VERSION}": [SERIES[key].collection(w) for key in members if key in keys for w in WEIGHTS]
+        for archive, members in archives.items()
+    }
+    groups = {archive: files for archive, files in groups.items() if files}
+    if "default" in keys:
+        groups[f"WenGridMonoWeb-{VERSION}"] = sorted(WEB_DIR.glob("*.css")) + sorted(WEB_DIR.glob("*.woff2"))
     RELEASE_DIR.mkdir(parents=True, exist_ok=True)
     for archive, files in groups.items():
         missing = [f.name for f in files if not f.exists()]
@@ -1047,6 +1052,17 @@ def package() -> None:
             for path in [ROOT / "OFL.txt", ROOT / "README.md", *files]:
                 zf.write(path, f"{archive}/{path.name}")
         print(f"{out.relative_to(ROOT)}: {len(files)} files, {out.stat().st_size / 1e6:.1f} MB")
+
+
+def source_files(keys: list[str], weights: list[str]) -> set[str]:
+    """The pinned sources that building series `keys` at `weights` reads."""
+    files = {EMOJI_VF, *(f"OpenMonoNerd-{style_token(m, i)}.ttf" for m in NERD_MASTERS for i in (False, True))}
+    files |= {openmono_file("", "Regular", italic) for italic in (False, True)}  # nerd_plan
+    for key in keys:
+        series = SERIES[key]
+        files.add(series.vf)
+        files |= {openmono_file(series.width, w, italic) for w in weights for italic in (False, True)}
+    return files
 
 
 def run(tasks: list[tuple], jobs: int) -> None:
@@ -1068,16 +1084,16 @@ def main() -> None:
     weights = args.weight or WEIGHTS
 
     stages = args.stages or ["fonts"]
+    keys = args.series or list(SERIES)
     if "fonts" in stages:
-        keys = args.series or list(SERIES)
         # Download up front so that parallel builds never fetch the same file.
-        for file in SHA256:
+        for file in sorted(source_files(keys, weights)):
             fetch(file)
         run([(build_task, key, weight, args.scale, args.shift_y) for key in keys for weight in weights], args.jobs)
     if "web" in stages:
         run([(build_web, weight) for weight in weights], args.jobs)
     if "package" in stages:
-        package()
+        package(keys)
 
 
 if __name__ == "__main__":

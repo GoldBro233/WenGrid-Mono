@@ -96,7 +96,7 @@ fc-cache -f ~/.local/share/fonts/WenGridMono
   - `cjk_chws_feature` WARN：`chws` 特性会压缩相邻标点的间距，破坏等宽网格，所以不加。
   - `xavgcharwidth` WARN：`xAvgCharWidth` 固定为一格宽（常规宽度为 600），和 Maple Mono CN、OpenMono Nerd 一样。按全部字形算出的平均值约 1120，有的程序会用这个值决定字符格宽度，格子就会宽一倍。
   - 其余 WARN（`linegaps`、`monospace`、`contour_count`、`math_signs_width` 等）在 OpenMono 原版里就有。
-- **CI**：`.github/workflows/build.yml` 在每次推送时构建全部字体，运行 fontbakery（排除 `file_size`），并上传发布用的压缩包。推送 `v*` 标签时会创建 GitHub Release。
+- **CI**：`.github/workflows/build.yml` 在每次推送时构建常规宽度的字体（WenGrid Mono 和 NF）和网页字体，运行 fontbakery（排除 `file_size`），并上传压缩包。推送 `v*` 标签时会创建 GitHub Release，只附常规宽度和网页字体两个压缩包；窄宽度和圆体需要在本地构建。
 
 ## 构建
 
@@ -112,7 +112,7 @@ uv run specimen.py                                   # 生成 specimen/ 下的�
 
 源字体按 [`SHA256SUMS`](SHA256SUMS) 里固定的版本下载到 `sources/`，下载后会校验 sha256。
 
-`package` 生成 4 个压缩包：常规宽度（78 MB）、窄宽度（308 MB）、圆体（103 MB）、网页字体（70 MB）。每个压缩包都附带 `OFL.txt` 和 `README.md`。
+`package` 生成 4 个压缩包：常规宽度（78 MB）、窄宽度（308 MB）、圆体（103 MB）、网页字体（70 MB）。每个压缩包都附带 `OFL.txt` 和 `README.md`。`--series` 可以限制打包的系列，例如 `uv run build.py package --series default` 只打包常规宽度和网页字体。
 
 ### 中文
 
