@@ -15,11 +15,35 @@ WenGrid Mono 的西文和符号来自 [OpenMono](https://github.com/anomalyco/op
 - OpenMono 已有的码位使用 OpenMono 的字形，只有省略号 `…`（U+2026）和破折号 `—`（U+2014）改用文渊黑体的中文字形。这两个字符的宽度沿用 OpenMono：WenGrid Mono 中占两格，NF 中占一格。
 - 斜体只倾斜西文，汉字保持直立。
 
+## 文件与安装
+
+每个字重是一个字体集合文件 `dist/WenGridMono-<字重>.ttc`，共 9 个文件，合计约 116 MB。每个文件包含 4 个样式：WenGrid Mono 的正体、斜体，WenGrid Mono NF 的正体、斜体。4 个样式共用一套字形，中文字形只存一份。如果做成 36 个单独的 TTF，合计约 420 MB。
+
+```sh
+mkdir -p ~/.local/share/fonts/WenGridMono
+cp dist/*.ttc ~/.local/share/fonts/WenGridMono/
+fc-cache -f ~/.local/share/fonts/WenGridMono
+```
+
+几点限制：
+
+- 4 个样式共用字形，缺字时显示的方框（`.notdef`）是正体的，斜体里也不倾斜。
+- 网页的 `@font-face` 只能加载集合里的第一个样式。`specimen.py` 会把各个样式分别导出成单独的 TTF 再使用。
+
+## 校验
+
+- **OTS**（Chrome、Firefox 加载字体时用的检查器）：`uv run --with opentype-sanitizer python -m ots dist/WenGridMono-Regular.ttc`，9 个集合文件全部通过。
+- **fontbakery**：`uvx fontbakery check-universal` 只接受单个字体文件，需要先把集合里的样式导出成 TTF 再检查。和 OpenMono 原版相比，只多出下面几项，都是有意为之或无法避免：
+  - `file_size` FAIL：单个样式约 12.7 MB，主要是汉字。实际分发的是集合文件，中文字形只存一份。
+  - `cjk_chws_feature` WARN：`chws` 特性会压缩相邻标点的间距，会破坏等宽网格，所以不加。
+  - `xavgcharwidth` WARN：`xAvgCharWidth` 固定为一格宽 600，和 Maple Mono CN、OpenMono Nerd 一样。按全部字形算出的平均值约 1120，有的程序会用这个值决定字符格宽度，格子就会宽一倍。
+  - 其余 WARN（`linegaps`、`monospace`、`contour_count`、`math_signs_width` 等）在 OpenMono 原版里就有。
+
 ## 构建
 
 ```sh
-uv run build.py                               # 构建所有字体族、字重和斜体，输出到 dist/
-uv run build.py --variant nf --weight Bold    # 只构建 NF 的 Bold 和 Bold Italic
+uv run build.py                               # 构建全部 9 个字重，输出到 dist/
+uv run build.py --weight Bold --weight Black  # 只构建指定字重
 uv run build.py --scale 0.96 --shift-y -10    # 调整中文的缩放和纵向偏移
 uv run specimen.py                            # 生成 specimen/poster.png 和 specimen/compare-regular.png
 ```

@@ -10,14 +10,14 @@ from __future__ import annotations
 import argparse
 import html
 import subprocess
+import tempfile
 from pathlib import Path
 
 from fontTools.ttLib import TTFont
 
-from build import CJK_RANGES, VARIANTS, VERSION, WEIGHTS, style_token
+from build import CJK_RANGES, DIST_DIR, FACES, FILE_FAMILY, VARIANTS, VERSION, WEIGHTS, style_token
 
 ROOT = Path(__file__).resolve().parent
-DIST_DIR = ROOT / "dist"
 BUILD_DIR = ROOT / "build"
 OUT_DIR = ROOT / "specimen"
 
@@ -34,18 +34,32 @@ def pad(text: str, width: int) -> str:
     return text + " " * (width - cells(text))
 
 
-def stem(path: Path, char: str) -> int:
-    font = TTFont(path)
+def collection(weight: str) -> Path:
+    return DIST_DIR / f"{FILE_FAMILY}-{weight}.ttc"
+
+
+def face_file(face_dir: Path, weight: str, variant, italic: bool) -> Path:
+    """The face of `weight`'s collection as a single TTF: Chromium's @font-face takes only face 0."""
+    out = face_dir / f"{variant.ps_family}-{style_token(weight, italic)}.ttf"
+    if not out.exists():
+        face = TTFont(collection(weight), fontNumber=FACES.index((variant, italic)), recalcBBoxes=False,
+                      recalcTimestamp=False)
+        face.save(out)
+    return out
+
+
+def stem(weight: str, char: str) -> int:
+    font = TTFont(collection(weight), fontNumber=0)
     glyph = font["glyf"][font.getBestCmap()[ord(char)]]
     return glyph.xMax - glyph.xMin
 
 
-def font_faces() -> str:
+def font_faces(face_dir: Path) -> str:
     rules = []
     for variant in VARIANTS.values():
         for weight in WEIGHTS:
             for italic in (False, True):
-                path = DIST_DIR / f"{variant.ps_family}-{style_token(weight, italic)}.ttf"
+                path = face_file(face_dir, weight, variant, italic)
                 rules.append(
                     f'@font-face {{ font-family: "{variant.family}"; src: url("{path.as_uri()}"); '
                     f"font-weight: {WEIGHT_VALUES[weight]}; font-style: {'italic' if italic else 'normal'}; }}"
@@ -108,12 +122,11 @@ def terminal_html() -> str:
         "├───────────┼──────────┼──────────┤",
     ]
     for weight in ("Thin", "Light", "Regular", "Bold", "Black"):
-        path = DIST_DIR / f"WenGridMono-{weight}.ttf"
-        table.append(f"│ {pad(weight, 9)} │ {pad(str(stem(path, '|')), 8)} │ {pad(str(stem(path, '丨')), 8)} │")
+        table.append(f"│ {pad(weight, 9)} │ {pad(str(stem(weight, '|')), 8)} │ {pad(str(stem(weight, '丨')), 8)} │")
     table.append("└───────────┴──────────┴──────────┘")
 
     files = [
-        ("\uf07b", "dir", "dist/", "字体产物：36 个 TTF"),
+        ("\uf07b", "dir", "dist/", "字体产物：9 个 TTC，36 个样式"),
         ("\ue73c", "py", "build.py", "构建脚本"),
         ("\ue73c", "py", "specimen.py", "宣传图与对比图"),
         ("\uf48a", "md", "README.md", "说明文档"),
@@ -205,7 +218,7 @@ footer { margin-top: 56px; font-size: 15px; color: var(--muted); display: flex; 
 """
 
 
-def poster() -> Path:
+def poster(face_dir: Path) -> Path:
     table_md = "\n".join(
         [
             f"| {pad('名称', 11)} | {pad('Family', 15)} | {pad('用途', 6)} |",
@@ -220,7 +233,7 @@ def poster() -> Path:
     page = f"""<!doctype html>
 <meta charset="utf-8">
 <style>
-{font_faces()}
+{font_faces(face_dir)}
 {POSTER_CSS}
 </style>
 <div class="poster">
@@ -295,7 +308,7 @@ fn main() {
 COMPARE_LARGE = "永和九年 Hxg 中文，"
 
 
-def compare(maple: Path) -> Path:
+def compare(maple: Path, face_dir: Path) -> Path:
     def panel(family: str, label: str) -> str:
         return f"""
 <section style="font-family: '{family}'">
@@ -304,7 +317,7 @@ def compare(maple: Path) -> Path:
   <pre class="grid large">{esc(COMPARE_LARGE)}</pre>
 </section>"""
 
-    wengrid = DIST_DIR / "WenGridMono-Regular.ttf"
+    wengrid = face_file(face_dir, "Regular", VARIANTS["default"], False)
     page = f"""<!doctype html>
 <meta charset="utf-8">
 <style>
@@ -336,8 +349,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--maple", type=Path, help="default: fc-match 'Maple Mono NF CN:style=Regular'")
     args = parser.parse_args()
-    poster()
-    compare(args.maple or fc_file("Maple Mono NF CN:style=Regular"))
+    with tempfile.TemporaryDirectory() as face_dir:
+        poster(Path(face_dir))
+        compare(args.maple or fc_file("Maple Mono NF CN:style=Regular"), Path(face_dir))
 
 
 if __name__ == "__main__":

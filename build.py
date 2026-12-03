@@ -11,6 +11,7 @@ import shutil
 import time
 import urllib.request
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
 import pathops
@@ -21,6 +22,7 @@ from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables import ttProgram
+from fontTools.ttLib.ttCollection import TTCollection
 from fontTools.varLib import instancer
 
 ROOT = Path(__file__).resolve().parent
@@ -129,6 +131,12 @@ VARIANTS = {
     "default": Variant("WenGrid Mono", "文格等宽", "WenGridMono", nerd=False),
     "nf": Variant("WenGrid Mono NF", "文格等宽 NF", "WenGridMonoNF", nerd=True),
 }
+
+# Each weight is one collection, dist/WenGridMono-<Weight>.ttc, holding these faces over a single
+# glyph set: the CJK glyphs, by far the largest part, are stored once instead of four times.
+FILE_FAMILY = "WenGridMono"
+FACES = tuple((variant, italic) for variant in VARIANTS.values() for italic in (False, True))
+ITALIC_SUFFIX = ".it"  # italic Latin glyph names in the shared glyph set
 
 # OpenMono Nerd ships only these weights; other weights take their icons and status symbols
 # from the nearest one. OpenMono's own NWID glyphs give every weight its one-cell symbols.
@@ -298,24 +306,53 @@ def draw_cjk(glyph_set, src_name: str, advance: int, target: int, mode: str | No
     return pen.glyph()
 
 
-def unique_name(name: str, taken: set[str], suffix: str) -> str:
-    while name in taken:
-        name += suffix
-    taken.add(name)
-    return name
+class GlyphPool:
+    """Glyphs appended to `font`, the glyph set that every face of one weight shares.
 
+    Added outlines are deduplicated by content, so the upright and italic faces share their CJK
+    glyphs and every Nerd glyph the two OpenMono Nerd masters draw alike.
+    """
 
-def append_glyphs(font: TTFont, added: list) -> None:
-    """Append (name, glyph, advance) entries to glyf, hmtx and the glyph order."""
-    glyf = font["glyf"]
-    hmtx = font["hmtx"]
-    order = font.getGlyphOrder() + [name for name, _, _ in added]
-    font.setGlyphOrder(order)
-    glyf.setGlyphOrder(order)
-    for name, glyph, advance in added:
-        glyph.recalcBounds(glyf)
-        glyf[name] = glyph
-        hmtx[name] = (advance, getattr(glyph, "xMin", 0))
+    def __init__(self, font: TTFont) -> None:
+        self.font = font
+        self.glyf = font["glyf"]
+        self.taken = set(font.getGlyphOrder())
+        self.pending: list[tuple[str, object, int]] = []
+        self.advances: dict[str, int] = {}
+        self.by_content: dict[tuple[int, bytes], str] = {}
+
+    def append(self, name: str, glyph, advance: int) -> None:
+        """Append a glyph under its own name, which must be new."""
+        assert name not in self.taken, name
+        self.taken.add(name)
+        self.pending.append((name, glyph, advance))
+        self.advances[name] = advance
+
+    def add(self, hint: str, glyph, advance: int) -> str:
+        """Append a simple glyph unless an identical one is already pooled; returns its name."""
+        key = (advance, glyph.compile(self.glyf))
+        if key not in self.by_content:
+            name = hint
+            while name in self.taken:
+                name += ".wg"
+            self.append(name, glyph, advance)
+            self.by_content[key] = name
+        return self.by_content[key]
+
+    def advance(self, name: str) -> int:
+        return self.advances[name] if name in self.advances else self.font["hmtx"][name][0]
+
+    def flush(self) -> None:
+        order = self.font.getGlyphOrder() + [name for name, _, _ in self.pending]
+        self.font.setGlyphOrder(order)
+        self.glyf.setGlyphOrder(order)
+        hmtx = self.font["hmtx"]
+        for name, glyph, _ in self.pending:
+            self.glyf[name] = glyph
+        for name, glyph, advance in self.pending:  # composites need their components in place
+            glyph.recalcBounds(self.glyf)
+            hmtx[name] = (advance, getattr(glyph, "xMin", 0))
+        self.pending.clear()
 
 
 def update_cmap(font: TTFont, mapping: dict[int, str], dropped: frozenset[int] = frozenset()) -> None:
@@ -376,76 +413,69 @@ def nerd_plan(italic: bool) -> tuple[frozenset[int], frozenset[int], frozenset[i
     return frozenset(narrow), frozenset(copied), frozenset(om_cmap.keys() - nf_cmap.keys())
 
 
-def add_nerd(font: TTFont, weight: str, italic: bool) -> int:
-    """Turn an OpenMono style into its OpenMono Nerd form; returns the number of glyphs added."""
-    narrow, copied, dropped = nerd_plan(italic)
+def nerd_mapping(src: TTFont, pool: GlyphPool, weight: str, italic: bool) -> dict[int, str]:
+    """Code points where OpenMono Nerd differs from the OpenMono style `src`, mapped into `pool`."""
+    narrow, copied, _ = nerd_plan(italic)
     master = min(NERD_MASTERS, key=lambda m: abs(WEIGHTS.index(m) - WEIGHTS.index(weight)))
     nerd = TTFont(fetch(f"OpenMonoNerd-{style_token(master, italic)}.ttf"))
     nerd_glyphs = nerd.getGlyphSet()
     nerd_glyf = nerd["glyf"]
     nerd_cmap = nerd.getBestCmap()
 
-    cmap = font.getBestCmap()
-    narrow_map = gsub_single(font, "NWID")
+    cmap = src.getBestCmap()
+    narrow_map = gsub_single(src, "NWID")
     mapping = {cp: narrow_map[cmap[cp]] for cp in narrow}
-    taken = set(font.getGlyphOrder())
-    names: dict[str, str] = {}
-    added = []
     for cp in sorted(copied):
         src_name = nerd_cmap[cp]
-        if src_name not in names:
-            names[src_name] = unique_name(src_name, taken, ".nf")
-            glyph = nerd_glyf[src_name]
-            if glyph.isComposite():  # component names differ between the fonts
-                advance, ops = outline(nerd, nerd_glyphs, src_name)
-                pen = TTGlyphPen(None)
-                for op, args in ops:
-                    getattr(pen, op)(*args)
-                glyph = pen.glyph()
-            else:  # verbatim, so the outline stays point-for-point identical
-                glyph = copy.deepcopy(glyph)
-                advance = nerd["hmtx"][src_name][0]
-            added.append((names[src_name], glyph, advance))
-        mapping[cp] = names[src_name]
-
-    append_glyphs(font, added)
-    update_cmap(font, mapping, dropped)
-    return len(added)
+        glyph = nerd_glyf[src_name]
+        if glyph.isComposite():  # component names differ between the fonts
+            advance, ops = outline(nerd, nerd_glyphs, src_name)
+            pen = TTGlyphPen(None)
+            for op, args in ops:
+                getattr(pen, op)(*args)
+            glyph = pen.glyph()
+        else:  # verbatim, so the outline stays point-for-point identical
+            glyph = copy.deepcopy(glyph)
+            advance = nerd["hmtx"][src_name][0]
+        mapping[cp] = pool.add(src_name, glyph, advance)
+    return mapping
 
 
-def merge_cjk(font: TTFont, cjk: TTFont, scale: float, shift_y: float) -> int:
-    """Append WenYuan glyphs for CJK and REPLACED code points; returns the number of glyphs added."""
-    base_cmap = font.getBestCmap()
-    hmtx = font["hmtx"]
-    cell = hmtx[base_cmap[ord("0")]][0]
-
+def cjk_mapping(pool: GlyphPool, cjk: TTFont, exclude: set[int], scale: float, shift_y: float) -> dict[int, str]:
+    """WenYuan glyphs for the CJK code points outside `exclude`: two cells, one for half-width forms."""
+    cell = pool.advance(pool.font.getBestCmap()[ord("0")])
     # Several code points can share one WenYuan glyph (compatibility ideographs, radicals).
     sources: dict[str, list[int]] = {}
     for cp, src_name in sorted(cjk.getBestCmap().items()):
-        if cp in REPLACED or (in_cjk_ranges(cp) and cp not in base_cmap):
+        if in_cjk_ranges(cp) and cp not in exclude:
             sources.setdefault(src_name, []).append(cp)
 
     glyph_set = cjk.getGlyphSet()
     cjk_hmtx = cjk["hmtx"]
-    taken = set(font.getGlyphOrder())
     dy = (1 - scale) * CJK_CENTER_Y + shift_y
-    added = []
     mapping: dict[int, str] = {}
     for src_name, cps in sources.items():
-        name = unique_name(f"uni{cps[0]:04X}", taken, ".wg")
         advance = cjk_hmtx[src_name][0]
-        mode = REPLACED.get(cps[0])
-        if mode:
-            target = hmtx[base_cmap[cps[0]]][0]
-        else:
-            target = 0 if advance == 0 else cell if advance <= cell else 2 * cell
-        added.append((name, draw_cjk(glyph_set, src_name, advance, target, mode, scale, dy), target))
+        target = 0 if advance == 0 else cell if advance <= cell else 2 * cell
+        glyph = draw_cjk(glyph_set, src_name, advance, target, None, scale, dy)
+        name = pool.add(f"uni{cps[0]:04X}", glyph, target)
         for cp in cps:
             mapping[cp] = name
+    return mapping
 
-    append_glyphs(font, added)
-    update_cmap(font, mapping)
-    return len(added)
+
+def replaced_mapping(pool: GlyphPool, cjk: TTFont, view: dict[int, str], scale: float, shift_y: float) -> dict[int, str]:
+    """WenYuan forms of the REPLACED code points, laid out over the width they have in `view`."""
+    glyph_set = cjk.getGlyphSet()
+    cjk_cmap = cjk.getBestCmap()
+    dy = (1 - scale) * CJK_CENTER_Y + shift_y
+    mapping: dict[int, str] = {}
+    for cp, mode in REPLACED.items():
+        src_name = cjk_cmap[cp]
+        target = pool.advance(view[cp])
+        glyph = draw_cjk(glyph_set, src_name, cjk["hmtx"][src_name][0], target, mode, scale, dy)
+        mapping[cp] = pool.add(f"uni{cp:04X}", glyph, target)
+    return mapping
 
 
 def set_names(font: TTFont, variant: Variant, weight: str, italic: bool) -> None:
@@ -480,45 +510,85 @@ def set_names(font: TTFont, variant: Variant, weight: str, italic: bool) -> None
     name_table.setName(variant.family_zh, 16, 3, 1, 0x804)
 
 
-def build(variant: Variant, weight: str, italic: bool, cjk: TTFont, scale: float, shift_y: float) -> Path:
-    token = style_token(weight, italic)
-    font = TTFont(fetch(f"OpenMono-{token}.ttf"), lazy=False)
-    nerd_added = add_nerd(font, weight, italic) if variant.nerd else 0
-    cjk_added = merge_cjk(font, cjk, scale, shift_y)
-    set_names(font, variant, weight, italic)
-    os2 = font["OS/2"]
+def make_face(data: bytes, order: list[str], src: TTFont, variant: Variant, weight: str, italic: bool,
+              mapping: dict[int, str]) -> TTFont:
+    """One face of the collection: the shared glyph set in `data`, with its own cmap and names.
+
+    The glyph tables stay as the raw bytes in `data`, so the collection stores them once. Italic
+    faces take their layout tables and slant metadata from the italic OpenMono style `src`.
+    """
+    face = TTFont(BytesIO(data), recalcBBoxes=False, recalcTimestamp=False)
+    face.setGlyphOrder(order)
+    if italic:
+        for tag in ("GSUB", "GPOS", "GDEF", "post"):
+            face[tag] = src[tag]
+        face["head"].macStyle = src["head"].macStyle
+        for attr in ("caretSlopeRise", "caretSlopeRun", "caretOffset"):
+            setattr(face["hhea"], attr, getattr(src["hhea"], attr))
+    face["cmap"] = copy.deepcopy(src["cmap"])
+    update_cmap(face, mapping, nerd_plan(italic)[2] if variant.nerd else frozenset())
+    face["OS/2"] = copy.deepcopy(src["OS/2"])
+    set_names(face, variant, weight, italic)
+    os2 = face["OS/2"]
     os2.achVendID = VENDOR_ID
-    os2.recalcUnicodeRanges(font)
-    os2.recalcCodePageRanges(font)
+    os2.recalcUnicodeRanges(face)
+    os2.recalcCodePageRanges(face)
     # The Latin cell, as in Maple Mono CN and OpenMono Nerd: some apps size the cell from it, and
     # the all-glyph average (about 1120) would double it. fontbakery's xAvgCharWidth WARN is expected.
-    os2.xAvgCharWidth = font["hmtx"][font.getBestCmap()[ord("0")]][0]
-    font["head"].fontRevision = float(VERSION)
+    os2.xAvgCharWidth = face["hmtx"][face.getBestCmap()[ord("0")]][0]
+    return face
+
+
+def build_weight(weight: str, cjk: TTFont, scale: float, shift_y: float) -> Path:
+    """Write one collection holding every FACES style of `weight` over a single glyph set."""
+    union = TTFont(fetch(f"OpenMono-{weight}.ttf"))
+    italic = TTFont(fetch(f"OpenMono-{style_token(weight, True)}.ttf"))
+    # Rename before any glyph table is read, so italic glyphs can sit beside the upright ones.
+    italic.setGlyphOrder([name + ITALIC_SUFFIX for name in italic.getGlyphOrder()])
+    sources = {False: union, True: italic}
+    pool = GlyphPool(union)
+    for name in italic.getGlyphOrder():
+        pool.append(name, italic["glyf"][name], italic["hmtx"][name][0])
+
+    base = {slope: font.getBestCmap() for slope, font in sources.items()}
+    shared_cjk = cjk_mapping(pool, cjk, base[False].keys() & base[True].keys(), scale, shift_y)
+    mappings = {}
+    for variant, slope in FACES:
+        mapping = {cp: name for cp, name in shared_cjk.items() if cp not in base[slope]}
+        if variant.nerd:
+            mapping |= nerd_mapping(sources[slope], pool, weight, slope)
+        mapping |= replaced_mapping(pool, cjk, base[slope] | mapping, scale, shift_y)
+        mappings[variant, slope] = mapping
+    pool.flush()
+
+    union["head"].fontRevision = float(VERSION)
     # Unhinted TrueType: turn on smart dropout control so thin strokes keep their pixels.
     prep = newTable("prep")
     prep.program = ttProgram.Program()
     prep.program.fromBytecode(SMART_DROPOUT)
-    font["prep"] = prep
+    union["prep"] = prep
+    buffer = BytesIO()
+    union.save(buffer)
+    order = union.getGlyphOrder()
 
+    collection = TTCollection()
+    collection.fonts = [
+        make_face(buffer.getvalue(), order, sources[slope], variant, weight, slope, mappings[variant, slope])
+        for variant, slope in FACES
+    ]
     DIST_DIR.mkdir(exist_ok=True)
-    out = DIST_DIR / f"{variant.ps_family}-{token}.ttf"
-    font.save(out)
-    nerd_note = f"+{nerd_added} Nerd, " if variant.nerd else ""
-    print(
-        f"  {out.relative_to(ROOT)}: {nerd_note}+{cjk_added} CJK, {len(font.getGlyphOrder())} glyphs, "
-        f"{out.stat().st_size / 1e6:.1f} MB"
-    )
+    out = DIST_DIR / f"{FILE_FAMILY}-{weight}.ttc"
+    collection.save(out)
+    print(f"  {out.relative_to(ROOT)}: {len(FACES)} faces, {len(order)} glyphs, {out.stat().st_size / 1e6:.1f} MB")
     return out
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=VARIANTS, action="append", help="default: all variants")
     parser.add_argument("--weight", choices=WEIGHTS, action="append", help="default: all weights")
     parser.add_argument("--scale", type=float, default=CJK_SCALE, help=f"CJK scale (default {CJK_SCALE})")
     parser.add_argument("--shift-y", type=float, default=CJK_SHIFT_Y, help=f"CJK vertical shift (default {CJK_SHIFT_Y})")
     args = parser.parse_args()
-    variants = [VARIANTS[name] for name in args.variant or VARIANTS]
 
     vf = TTFont(fetch(WENYUAN_VF))
     probe = TTFont(fetch(WENYUAN_VF))
@@ -541,9 +611,7 @@ def main() -> None:
             f"{weight}: gray ratio {achieved:.3f} (target {ratio:.3f}), WenYuan wght {wght:g}"
             f"{' extrapolated' if wght < axis_min else ''}, instanced in {time.monotonic() - started:.1f}s"
         )
-        for variant in variants:
-            for italic in (False, True):
-                build(variant, weight, italic, cjk, args.scale, args.shift_y)
+        build_weight(weight, cjk, args.scale, args.shift_y)
 
 
 if __name__ == "__main__":
