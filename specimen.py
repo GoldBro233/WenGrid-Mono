@@ -2,6 +2,7 @@
 """Render WenGrid Mono specimens with headless Chromium.
 
 specimen/poster.png          promo poster for WenGrid Mono and WenGrid Mono NF
+specimen/variants.png        widths, the Rounded design, optional features and emoji
 specimen/compare-regular.png Maple Mono NF CN Regular next to WenGrid Mono Regular
 """
 
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from fontTools.ttLib import TTFont
 
-from build import CJK_RANGES, DIST_DIR, FACES, FILE_FAMILY, VARIANTS, VERSION, WEIGHTS, style_token
+from build import CJK_RANGES, DEFAULT, ROUNDED, SERIES, VERSION, WEIGHTS, Series, style_token
 
 ROOT = Path(__file__).resolve().parent
 BUILD_DIR = ROOT / "build"
@@ -34,37 +35,42 @@ def pad(text: str, width: int) -> str:
     return text + " " * (width - cells(text))
 
 
-def collection(weight: str) -> Path:
-    return DIST_DIR / f"{FILE_FAMILY}-{weight}.ttc"
-
-
-def face_file(face_dir: Path, weight: str, variant, italic: bool) -> Path:
-    """The face of `weight`'s collection as a single TTF: Chromium's @font-face takes only face 0."""
+def face_file(face_dir: Path, series: Series, weight: str, nerd: bool, italic: bool) -> Path:
+    """One face of a collection as a single TTF: Chromium's @font-face takes only face 0."""
+    variant = series.variant(nerd)
     out = face_dir / f"{variant.ps_family}-{style_token(weight, italic)}.ttf"
     if not out.exists():
-        face = TTFont(collection(weight), fontNumber=FACES.index((variant, italic)), recalcBBoxes=False,
-                      recalcTimestamp=False)
+        face = TTFont(series.collection(weight), fontNumber=series.faces.index((variant, italic)),
+                      recalcBBoxes=False, recalcTimestamp=False)
         face.save(out)
     return out
 
 
 def stem(weight: str, char: str) -> int:
-    font = TTFont(collection(weight), fontNumber=0)
+    font = TTFont(DEFAULT.collection(weight), fontNumber=0)
     glyph = font["glyf"][font.getBestCmap()[ord(char)]]
     return glyph.xMax - glyph.xMin
 
 
+def cell_width(series: Series) -> int:
+    font = TTFont(series.collection("Regular"), fontNumber=0)
+    return font["hmtx"][font.getBestCmap()[ord("0")]][0]
+
+
+def face_rule(family: str, path: Path, weight: str, italic: bool = False) -> str:
+    return (
+        f'@font-face {{ font-family: "{family}"; src: url("{path.as_uri()}"); '
+        f"font-weight: {WEIGHT_VALUES[weight]}; font-style: {'italic' if italic else 'normal'}; }}"
+    )
+
+
 def font_faces(face_dir: Path) -> str:
-    rules = []
-    for variant in VARIANTS.values():
-        for weight in WEIGHTS:
-            for italic in (False, True):
-                path = face_file(face_dir, weight, variant, italic)
-                rules.append(
-                    f'@font-face {{ font-family: "{variant.family}"; src: url("{path.as_uri()}"); '
-                    f"font-weight: {WEIGHT_VALUES[weight]}; font-style: {'italic' if italic else 'normal'}; }}"
-                )
-    return "\n".join(rules)
+    return "\n".join(
+        face_rule(DEFAULT.variant(nerd).family, face_file(face_dir, DEFAULT, weight, nerd, italic), weight, italic)
+        for nerd in (False, True)
+        for weight in WEIGHTS
+        for italic in (False, True)
+    )
 
 
 def screenshot(page: str, name: str, width: int, height: int) -> Path:
@@ -126,7 +132,7 @@ def terminal_html() -> str:
     table.append("└───────────┴──────────┴──────────┘")
 
     files = [
-        ("\uf07b", "dir", "dist/", "字体产物：9 个 TTC，36 个样式"),
+        ("\uf07b", "dir", "dist/", "字体产物：54 个 TTC，216 个样式"),
         ("\ue73c", "py", "build.py", "构建脚本"),
         ("\ue73c", "py", "specimen.py", "宣传图与对比图"),
         ("\uf48a", "md", "README.md", "说明文档"),
@@ -243,8 +249,9 @@ def poster(face_dir: Path) -> Path:
       <div class="latin">WenGrid Mono</div>
       <div class="tag">OpenMono 的西文与符号 × 文渊黑体的中文 · 中英文严格 <b>2 : 1</b> 等宽</div>
       <div class="chips">
-        <span>9 个字重 Thin → Black</span><span>正体 + 斜体</span><span>27,584 个汉字 · 基本区 + 扩展 A</span>
-        <span>代码连字</span><span>NF 版 · Nerd Font 图标</span><span>SIL OFL 1.1</span>
+        <span>9 个字重 Thin → Black</span><span>正体 + 斜体</span><span>5 种宽度</span><span>黑体 + 圆体</span>
+        <span>27,584 个汉字 · 基本区 + 扩展 A</span><span>代码连字</span><span>NF 版 · Nerd Font 图标</span>
+        <span>单色 emoji</span><span>SIL OFL 1.1</span>
       </div>
     </div>
     <div class="cellbox">
@@ -279,12 +286,99 @@ def poster(face_dir: Path) -> Path:
   </div>
 
   <footer>
-    <span>WenGrid Mono {VERSION} · OpenMono v1.001 © Belleve Invis, Anomaly · 文渊黑体 v1.110 © Takushun Wu, Adobe</span>
+    <span>WenGrid Mono {VERSION} · OpenMono v1.001 © Belleve Invis, Anomaly · 文渊黑体、圆体 v1.110 © Takushun Wu, Adobe · Noto Emoji © Google</span>
     <span>SIL Open Font License 1.1</span>
   </footer>
 </div>
 """
     return screenshot(page, "poster", 1600, 2140)
+
+
+# ---------------------------------------------------------------- widths, Rounded, features, emoji
+
+VARIANTS_CSS = """
+:root { --bg: #0d0f13; --panel: #151920; --line: #262c36; --fg: #e6e9ef; --muted: #8b94a3; --acc: #7dd3c0; }
+html { background: var(--bg); color: var(--fg); }
+body { margin: 0; padding: 56px 72px; width: 1600px; box-sizing: border-box; }
+h2 { font: 500 22px "default"; color: var(--acc); margin: 40px 0 14px; letter-spacing: .05em; }
+h2:first-child { margin-top: 0; }
+h2 small { color: var(--muted); font-weight: 400; font-size: 17px; margin-left: 12px; }
+.row { display: grid; grid-template-columns: 330px 1fr; align-items: baseline; border-bottom: 1px solid #1b2028; }
+.label { font: 400 16px "default"; color: var(--muted); }
+.sample { font-size: 30px; line-height: 1.6; white-space: pre; }
+.grid { background-image: linear-gradient(to right, rgba(255, 255, 255, .07) 1px, transparent 1px); background-size: 1ch 100%; }
+.seg1 { background: #82aaff; color: #0d0f13; } .sep1 { color: #82aaff; background: #2e3a4f; }
+.seg2 { background: #2e3a4f; color: #c3e88d; } .sep2 { color: #2e3a4f; }
+"""
+
+WIDTH_TEXT = "文格等宽 WenGrid Mono 0Oo1lI -> 中文。"
+DESIGN_TEXT = "永和九年，岁在癸丑 Hxg 0Oo1lI"
+FEATURE_TEXT = "他说：“你好，世界！”然后走了。"
+EMOJI_TEXT = "表情 😀 👍🏽 👨‍👩‍👧 🇨🇳 #️⃣ 🚀 ✅ ❤ 完"
+PROMPT = (
+    '<span class="seg1">\uf303 \uf07c ~/wengrid </span><span class="sep1">\ue0b0</span>'
+    '<span class="seg2"> \ue0a0 main \uf00c </span><span class="sep2">\ue0b0</span> eza --icons 文件 \uf07b \ue73c'
+)
+
+
+def variants(face_dir: Path) -> Path:
+    rules = [face_rule("default", face_file(face_dir, DEFAULT, "Regular", False, False), "Regular")]
+
+    def family(series: Series, weight: str = "Regular", nerd: bool = False) -> str:
+        alias = f"{series.key}-{weight}-{nerd}"
+        rules.append(face_rule(alias, face_file(face_dir, series, weight, nerd, False), "Regular"))
+        return alias
+
+    def row(label: str, alias: str, text: str, style: str = "") -> str:
+        return (
+            f'<div class="row"><span class="label">{esc(label)}</span>'
+            f'<span class="sample grid" style="font-family: \'{alias}\'; {style}">{text}</span></div>'
+        )
+
+    widths = [
+        row(f"{series.variant(False).family} · {cell_width(series)}", family(series), esc(WIDTH_TEXT))
+        for series in SERIES.values()
+        if series.design is not ROUNDED
+    ]
+    rounded = SERIES["rounded"]
+    designs = [
+        row(f"{series.variant(False).family} {weight}", family(series, weight), esc(DESIGN_TEXT))
+        for weight in ("Light", "Regular", "Bold")
+        for series in (DEFAULT, rounded)
+    ]
+    default = family(DEFAULT)
+    features = [
+        row("默认", default, esc(FEATURE_TEXT)),
+        row("ss01 全角中文引号", default, esc(FEATURE_TEXT), "font-feature-settings: 'ss01'"),
+        row("ss02 中文标点居中", default, esc(FEATURE_TEXT), "font-feature-settings: 'ss02'"),
+        row("ss01 + ss02", default, esc(FEATURE_TEXT), "font-feature-settings: 'ss01', 'ss02'"),
+    ]
+    emoji = [
+        row("WenGrid Mono", default, esc(EMOJI_TEXT)),
+        row("WenGrid Mono UltraCondensed", family(SERIES["ultracondensed"]), esc(EMOJI_TEXT)),
+    ]
+    terminal = [
+        row(series.variant(True).family, family(series, nerd=True), PROMPT)
+        for series in (DEFAULT, SERIES["condensed"], SERIES["ultracondensed"])
+    ]
+    page = f"""<!doctype html>
+<meta charset="utf-8">
+<style>
+{chr(10).join(rules)}
+{VARIANTS_CSS}
+</style>
+<h2>五种宽度 <small>Regular · 字符格宽度（单位：1/1000 em），汉字始终占两格</small></h2>
+{chr(10).join(widths)}
+<h2>黑体与圆体 <small>WenGrid Mono Rounded 的中文来自文渊圆体，西文不变</small></h2>
+{chr(10).join(designs)}
+<h2>可选特性 <small>ss01 只在 WenGrid Mono 中提供；NF 的非中文字符保持一格</small></h2>
+{chr(10).join(features)}
+<h2>单色 emoji <small>来自 Noto Emoji，宽 emoji 占两格</small></h2>
+{chr(10).join(emoji)}
+<h2>窄宽度的 NF <small>Nerd Font 图标随字符格缩小，Powerline 分隔符填满一格</small></h2>
+{chr(10).join(terminal)}
+"""
+    return screenshot(page, "variants", 1600, 1500)
 
 
 # ---------------------------------------------------------------- Maple comparison
@@ -317,7 +411,7 @@ def compare(maple: Path, face_dir: Path) -> Path:
   <pre class="grid large">{esc(COMPARE_LARGE)}</pre>
 </section>"""
 
-    wengrid = face_file(face_dir, "Regular", VARIANTS["default"], False)
+    wengrid = face_file(face_dir, DEFAULT, "Regular", False, False)
     page = f"""<!doctype html>
 <meta charset="utf-8">
 <style>
@@ -351,6 +445,7 @@ def main() -> None:
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as face_dir:
         poster(Path(face_dir))
+        variants(Path(face_dir))
         compare(args.maple or fc_file("Maple Mono NF CN:style=Regular"), Path(face_dir))
 
 

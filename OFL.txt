@@ -1,11 +1,11 @@
-WenGrid Mono (文格等宽) combines OpenMono and WenYuan Sans SC.
+WenGrid Mono (文格等宽) combines OpenMono, WenYuan Sans SC / WenYuan Rounded SC and Noto Emoji.
 
 OpenMono:
 Copyright (c) 2015-2026, Renzhi Li (aka. Belleve Invis, belleve@typeof.net)
 Copyright (c) 2025, Ahmed Hatem (https://github.com/ahatem).
 Copyright (c) 2026, Anomaly.
 
-WenYuan Sans SC:
+WenYuan Sans SC, WenYuan Rounded SC:
 Copyright (c) 2024-2026, Takushun Wu (https://github.com/takushun-wu/),
 with Reserved Font Name 'WenYuan Sans', '文渊黑体', 'WenYuan Serif', '文渊宋体', 'WenYuan Rounded', '文渊圆体'.
 
@@ -24,6 +24,9 @@ Copyright 2022 The Noto Project Authors (https://github.com/notofonts/). Noto is
 Saudi Riyal Font © Emran Alhaddad - Used under SIL Open Font License 1.1
 
 Copyright 2024 The SN Pro Project Authors (https://github.com/supernotes/sn-pro)
+
+Noto Emoji:
+Copyright 2013 Google LLC
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

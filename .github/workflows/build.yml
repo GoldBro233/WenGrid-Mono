@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # release assets on tags
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Cache pinned sources
+        uses: actions/cache@v4
+        with:
+          path: sources
+          key: sources-${{ hashFiles('SHA256SUMS') }}
+
+      - name: Build collections (OTS checks each), web fonts and archives
+        run: uv run build.py fonts web package --jobs 4
+
+      - name: fontbakery
+        # file_size fails by design: the CJK glyph set alone is about 12 MB.
+        run: |
+          uv run python -c "from fontTools.ttLib import TTFont; TTFont('dist/WenGridMono-Regular.ttc', fontNumber=0, recalcBBoxes=False).save('fontbakery.ttf')"
+          uvx fontbakery check-universal --exclude-checkid file_size --loglevel FAIL --succinct fontbakery.ttf
+
+      - name: Upload archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: WenGridMono
+          path: dist/release/*.zip
+          compression-level: 0
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/release/*.zip --title "$GITHUB_REF_NAME" --generate-notes

@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Build WenGrid Mono (文格等宽): OpenMono Latin and symbols + WenYuan Sans SC CJK on a 2:1 cell grid."""
+"""Build WenGrid Mono (文格等宽): OpenMono Latin and symbols + WenYuan CJK on a 2:1 cell grid.
+
+stages (default: fonts)
+  fonts    dist/<Series>-<Weight>.ttc: WenGrid Mono and WenGrid Mono NF, upright and italic,
+           over one glyph set; every collection is checked with OTS
+  web      dist/web: WOFF2 chunks and one CSS file per weight of the default series
+  package  dist/release: zip archives of the collections and web fonts, with OFL.txt and README.md
+"""
 
 from __future__ import annotations
 
@@ -9,58 +16,51 @@ import functools
 import hashlib
 import shutil
 import time
+import unicodedata
+import urllib.parse
 import urllib.request
+import zipfile
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
+import ots
 import pathops
+import ttfautohint
 from fontTools import subset
+from fontTools.otlLib import builder as otl
 from fontTools.pens.areaPen import AreaPen
 from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
-from fontTools.ttLib import TTFont, newTable
-from fontTools.ttLib.tables import ttProgram
+from fontTools.ttLib import TTFont
+from fontTools.ttLib.tables import otBase, otTables
 from fontTools.ttLib.ttCollection import TTCollection
 from fontTools.varLib import instancer
 
 ROOT = Path(__file__).resolve().parent
 SOURCE_DIR = ROOT / "sources"
 DIST_DIR = ROOT / "dist"
+WEB_DIR = DIST_DIR / "web"
+RELEASE_DIR = DIST_DIR / "release"
 
-VERSION = "0.300"
+VERSION = "0.400"
 VENDOR_ID = "NONE"
 
 OPENMONO_TAG = "v1.001"
 WENYUAN_TAG = "v1.110"
-WENYUAN_VF = "WenYuanSansSCVF.ttf"
+NOTO_EMOJI_COMMIT = "8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5"  # google/fonts
+NOTO_EMOJI_VERSION = "3.002"
+SANS_VF = "WenYuanSansSCVF.ttf"
+FLEX_VF = "WenYuanSansSCFlexVF.ttf"  # WenYuan Sans with a wdth axis, for the condensed series
+ROUNDED_VF = "WenYuanRoundedSCVF.ttf"
+EMOJI_VF = "NotoEmoji[wght].ttf"
 
-# Pinned source files; a mismatch aborts the build.
+# Pinned source files, in sha256sum format; a mismatch aborts the build.
 SHA256 = {
-    "OpenMono-Thin.ttf": "8f9bffbfd8cadd2810079a7ff0aa909015e2fb4c29a8dd0a70d3a9da0e3fbe40",
-    "OpenMono-ThinItalic.ttf": "041ff2f934461ddce8d3ca39888a5e743c5581205abcdee4661b8694a958a4f5",
-    "OpenMono-ExtraLight.ttf": "ddb0713b9117a591a021b44bdaba135d05d37b65abdcfbfb1448c878c98c5220",
-    "OpenMono-ExtraLightItalic.ttf": "f7fca80980e573aee3cef6f76348a54de324c49bbc5f75e1ced260a5f0020a3c",
-    "OpenMono-Light.ttf": "39e26ebb5a8b6ff50182fd2af1dcd05b5e859dcc463fbfbd5e3c3b295e1edbd2",
-    "OpenMono-LightItalic.ttf": "b2f21a46d69be90456ba1447e1aa2acf09b30bc5cfd7a643ac0205eaf7e5330e",
-    "OpenMono-Regular.ttf": "4c3f6c78487ec5c8fce902696f6a3500cf180142288653bf03eeb3cd5d7f23ef",
-    "OpenMono-Italic.ttf": "552585911836b2c8035be74023aff32354c26bc703c401bce0d809ccb94cf80e",
-    "OpenMono-Medium.ttf": "c3d1d1ec0b92aeefa8d13c54432f59c2030b705e8ed70bd045c6ef61ae487fa0",
-    "OpenMono-MediumItalic.ttf": "315cf49cd67c08c02c68eb2dd7792bef3889550c47977b6a512517ef6d841b4d",
-    "OpenMono-SemiBold.ttf": "b0e9edfdbf287a5e3bd45712b82900026ca729163f43a32de5161439a5bf4d29",
-    "OpenMono-SemiBoldItalic.ttf": "58817ff1c2ae4f06a34d1fbf57bfc30e88b048ed6be7f1c3f2022202666fc972",
-    "OpenMono-Bold.ttf": "6435449680d059347ced35a45387fec151f28fbca37c450025cba45ec582bec3",
-    "OpenMono-BoldItalic.ttf": "6be1c022a595f25068e0b2eb8aecca5708b1bf2d78ae6480547d1befc807777a",
-    "OpenMono-ExtraBold.ttf": "52252bbba542761ec7354a123a55fffb19e53c987f1744aae470b8c648aafde6",
-    "OpenMono-ExtraBoldItalic.ttf": "74d06545deb8a0ab96c4bf2d5861ee451c2df2649a848218a410b335571f5aee",
-    "OpenMono-Black.ttf": "aaad4e3370ea2478c86dde6330dfa2f1e83e1a8d55a3aad29fcf973d47c65fe2",
-    "OpenMono-BlackItalic.ttf": "2e13a016d8d18377629131fc8ff6f5906087b3e07c26d21d019da72bb7b0b0f0",
-    "OpenMonoNerd-Regular.ttf": "1e0e5723710fd3d49590c9dce64ec25217df34a41d55c006a887cec87276a035",
-    "OpenMonoNerd-Italic.ttf": "db7576c05dccb72b11b5e450e8377edeb02ef6af93f5b86d248837b2732cfaaa",
-    "OpenMonoNerd-Bold.ttf": "26464e323d4deeec7493db484765a79ecfe450a97ab8bb2cce67cabddb417565",
-    "OpenMonoNerd-BoldItalic.ttf": "f0e6aa10d644544f80bd0116ed6f3f4504486306252f8d4ff136de44d6ddde5e",
-    WENYUAN_VF: "9801aaba39318b229a6de046dc6aae50dbb3df94d35b191ad78c2f5cee636b09",
+    name: digest
+    for digest, name in (line.split(maxsplit=1) for line in (ROOT / "SHA256SUMS").read_text().splitlines())
 }
 
 # CJK glyphs are scaled about the centre of the Source Han ideographic em box (-120..880).
@@ -69,6 +69,7 @@ SHA256 = {
 CJK_SCALE = 0.94
 CJK_CENTER_Y = 380
 CJK_SHIFT_Y = -20
+NORMAL_CELL = 600  # OpenMono's cell; the condensed series take narrower WenYuan Flex instances
 
 # CJK weight is chosen by gray value: the mean ink of GRAY_CJK per two-cell box over the mean ink
 # of GRAY_LATIN per cell. The target ratio is a least-squares fit of Maple Mono NF CN 7.9 measured
@@ -89,9 +90,7 @@ GRAY_RATIO_PER_100 = 0.0128
 EXTRAPOLATE_LIMIT = 150
 EXTRAPOLATE_STEP = 100
 
-SMART_DROPOUT = bytes.fromhex("b801ff85b0048d")  # PUSHW 511, SCANCTRL, PUSHB 4, SCANTYPE
-
-# Blocks taken from WenYuan Sans; code points OpenMono already maps keep the OpenMono glyph.
+# Blocks taken from WenYuan; code points OpenMono already maps keep the OpenMono glyph.
 CJK_RANGES = (
     (0x2E80, 0x2EFF),  # CJK Radicals Supplement
     (0x2F00, 0x2FDF),  # Kangxi Radicals
@@ -116,7 +115,49 @@ STRETCH = "stretch"  # the stroke itself is stretched horizontally
 SPREAD = "spread"  # contour positions are scaled, each contour keeps its shape
 REPLACED = {0x2014: STRETCH, 0x2026: SPREAD}  # — …
 
+# Optional features. ss01 draws curly quotes with WenYuan's full-width forms, two cells wide; NF
+# leaves it out so every non-CJK character stays one cell. ss02 centres the CENTERED_PUNCTUATION
+# in their two cells as Traditional Chinese sets them; True also centres vertically.
+FULLWIDTH_QUOTES = (0x2018, 0x2019, 0x201C, 0x201D)  # ‘ ’ “ ”
+CENTERED_PUNCTUATION = {
+    0x3001: True, 0x3002: True, 0xFF0C: True, 0xFF0E: True,  # 、。，．
+    0xFF01: False, 0xFF1A: False, 0xFF1B: False, 0xFF1F: False,  # ！：；？
+}
+FEATURE_NAMES = {"ss01": ("Full-width CJK quotes", "全角中文引号"), "ss02": ("Centered CJK punctuation", "中文标点居中")}
+
+# Noto Emoji draws on a 2600-wide advance (2048 upm) with its emoji box at y -340..1740; emoji are
+# scaled to fill their cells and centred on the CJK centre. Wide emoji (East Asian Width W) take
+# two cells, the rest one. WenGrid weights outside Noto Emoji's wght axis are clamped to it.
+EMOJI_ADVANCE = 2600
+EMOJI_CENTER_Y = 700
+
+# OpenMono Nerd ships only these weights, at the normal width; other weights take their icons and
+# status symbols from the nearest one. OpenMono's own NWID glyphs give every style its one-cell
+# symbols. Condensed cells scale the icons down whole; glyphs that must span the cell (box
+# drawing, Powerline separators, progress bars) are only narrowed.
+NERD_MASTERS = ("Regular", "Bold")
+NERD_SPAN = ((0x2500, 0x259F), (0xE0B0, 0xE0D7), (0xEE00, 0xEE0B))
+
 WEIGHTS = ("Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black")
+WIDTH_ZH = {"": "", "SemiCondensed": "半窄", "Condensed": "窄", "ExtraCondensed": "特窄", "UltraCondensed": "超窄"}
+ITALIC_SUFFIX = ".it"  # italic Latin glyph names in the shared glyph set
+
+COPYRIGHT = (
+    "Copyright (c) 2015-2026, Renzhi Li (aka. Belleve Invis); Copyright (c) 2025, Ahmed Hatem; "
+    "Copyright (c) 2026, Anomaly. Copyright (c) 2024-2026, Takushun Wu, with Reserved Font Names "
+    "'WenYuan Sans', '文渊黑体', 'WenYuan Rounded', '文渊圆体'; Copyright 2010-2025 Adobe, with Reserved "
+    "Font Name 'Source'; Copyright 2013 Google LLC (Noto Emoji); and the other WenYuan contributors "
+    "listed in OFL.txt."
+)
+DESIGNER = (
+    "Belleve Invis, Anomaly (Latin, OpenMono); Takushun Wu, Adobe (CJK, WenYuan); Google (emoji, Noto Emoji)"
+)
+DESCRIPTION = (
+    "WenGrid Mono (文格等宽): OpenMono Latin and symbols with WenYuan CJK and Noto Emoji, "
+    "every CJK character exactly two cells wide."
+)
+LICENSE = "This Font Software is licensed under the SIL Open Font License, Version 1.1."
+LICENSE_URL = "https://openfontlicense.org"
 
 
 @dataclass(frozen=True)
@@ -127,34 +168,57 @@ class Variant:
     nerd: bool  # one-cell symbols and Nerd Font icons, as in OpenMono Nerd
 
 
-VARIANTS = {
-    "default": Variant("WenGrid Mono", "文格等宽", "WenGridMono", nerd=False),
-    "nf": Variant("WenGrid Mono NF", "文格等宽 NF", "WenGridMonoNF", nerd=True),
+@dataclass(frozen=True)
+class Design:
+    name: str  # family name suffix, empty for the default design
+    zh: str
+    vf: str
+    source: str
+
+
+SANS = Design("", "", SANS_VF, f"WenYuan Sans {WENYUAN_TAG[1:]}")
+ROUNDED = Design("Rounded", "圆体", ROUNDED_VF, f"WenYuan Rounded {WENYUAN_TAG[1:]}")
+
+
+@dataclass(frozen=True)
+class Series:
+    """WenGrid Mono and its NF twin at one width with one CJK design; one collection per weight."""
+
+    design: Design
+    width: str = ""  # OpenMono's width name, empty for the normal width
+
+    @property
+    def key(self) -> str:
+        return (self.width + self.design.name).lower() or "default"
+
+    @property
+    def file_family(self) -> str:
+        return f"WenGridMono{self.width}{self.design.name}"
+
+    @property
+    def vf(self) -> str:
+        return FLEX_VF if self.width else self.design.vf
+
+    def variant(self, nerd: bool) -> Variant:
+        nf = "NF" if nerd else ""
+        family = " ".join(filter(None, ("WenGrid Mono", self.width, self.design.name, nf)))
+        family_zh = " ".join(filter(None, ("文格等宽", WIDTH_ZH[self.width], self.design.zh, nf)))
+        return Variant(family, family_zh, family.replace(" ", ""), nerd)
+
+    @property
+    def faces(self) -> tuple[tuple[Variant, bool], ...]:
+        """The faces of each collection, in order: default upright, italic, NF upright, italic."""
+        return tuple((self.variant(nerd), italic) for nerd in (False, True) for italic in (False, True))
+
+    def collection(self, weight: str) -> Path:
+        return DIST_DIR / f"{self.file_family}-{weight}.ttc"
+
+
+SERIES = {
+    series.key: series
+    for series in (Series(SANS), *(Series(SANS, width) for width in WIDTH_ZH if width), Series(ROUNDED))
 }
-
-# Each weight is one collection, dist/WenGridMono-<Weight>.ttc, holding these faces over a single
-# glyph set: the CJK glyphs, by far the largest part, are stored once instead of four times.
-FILE_FAMILY = "WenGridMono"
-FACES = tuple((variant, italic) for variant in VARIANTS.values() for italic in (False, True))
-ITALIC_SUFFIX = ".it"  # italic Latin glyph names in the shared glyph set
-
-# OpenMono Nerd ships only these weights; other weights take their icons and status symbols
-# from the nearest one. OpenMono's own NWID glyphs give every weight its one-cell symbols.
-NERD_MASTERS = ("Regular", "Bold")
-
-COPYRIGHT = (
-    "Copyright (c) 2015-2026, Renzhi Li (aka. Belleve Invis); Copyright (c) 2025, Ahmed Hatem; "
-    "Copyright (c) 2026, Anomaly. Copyright (c) 2024-2026, Takushun Wu, with Reserved Font Name "
-    "'WenYuan Sans', '文渊黑体'; Copyright 2010-2025 Adobe, with Reserved Font Name 'Source'; "
-    "and the other WenYuan Sans contributors listed in OFL.txt."
-)
-DESIGNER = "Belleve Invis, Anomaly (Latin, OpenMono); Takushun Wu, Adobe (CJK, WenYuan Sans)"
-DESCRIPTION = (
-    "WenGrid Mono (文格等宽): OpenMono Latin and symbols with WenYuan Sans SC CJK, "
-    "every CJK character exactly two cells wide."
-)
-LICENSE = "This Font Software is licensed under the SIL Open Font License, Version 1.1."
-LICENSE_URL = "https://openfontlicense.org"
+DEFAULT = SERIES["default"]
 
 
 def style_token(weight: str, italic: bool) -> str:
@@ -171,6 +235,14 @@ def style_label(weight: str, italic: bool) -> str:
     return "Italic" if weight == "Regular" else f"{weight} Italic"
 
 
+def openmono_file(width: str, weight: str, italic: bool) -> str:
+    """OpenMono-Bold.ttf, OpenMono-Condensed.ttf, OpenMono-CondensedBoldItalic.ttf, ..."""
+    token = style_token(weight, italic)
+    if width and token == "Regular":
+        token = ""
+    return f"OpenMono-{width}{token}.ttf"
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as f:
@@ -180,8 +252,10 @@ def sha256(path: Path) -> str:
 
 
 def source_url(file: str) -> str:
-    if file == WENYUAN_VF:
+    if file.startswith("WenYuan"):
         return f"https://github.com/takushun-wu/WenYuanFonts/releases/download/{WENYUAN_TAG}/{file}"
+    if file == EMOJI_VF:
+        return f"https://github.com/google/fonts/raw/{NOTO_EMOJI_COMMIT}/ofl/notoemoji/{urllib.parse.quote(file)}"
     family_dir = file.split("-", 1)[0]
     return f"https://github.com/anomalyco/openmono/raw/{OPENMONO_TAG}/fonts/{family_dir}/ttf/{file}"
 
@@ -205,6 +279,12 @@ def fetch(file: str) -> Path:
     return path
 
 
+def hinted(file: str) -> TTFont:
+    """An OpenMono style hinted by ttfautohint. CJK, Nerd and emoji glyphs merged later stay unhinted:
+    ttfautohint has no CJK module and would hint them as Latin, doubling the file."""
+    return TTFont(BytesIO(ttfautohint.ttfautohint(in_file=str(fetch(file)), no_info=True)))
+
+
 def weight_value(weight: str) -> int:
     return (WEIGHTS.index(weight) + 1) * 100
 
@@ -226,17 +306,25 @@ def mean_ink(font: TTFont, chars: str) -> float:
     return sum(ink(glyph_set, cmap[ord(c)]) for c in chars) / len(chars)
 
 
-def wght_axis(font: TTFont):
-    return next(a for a in font["fvar"].axes if a.axisTag == "wght")
+def axis(font: TTFont, tag: str):
+    return next(a for a in font["fvar"].axes if a.axisTag == tag)
 
 
-def cjk_instance(vf: TTFont, wght: float) -> TTFont:
-    """WenYuan Sans at `wght`, extrapolated linearly below the wght axis minimum."""
-    lo = wght_axis(vf).minValue
+def location(vf: TTFont, wght: float, wdth: float | None) -> dict[str, float]:
+    """Every axis pinned: wght, wdth if given, the rest (ital, HGHT) at their defaults."""
+    loc = {a.axisTag: a.defaultValue for a in vf["fvar"].axes} | {"wght": wght}
+    if wdth is not None:
+        loc["wdth"] = wdth
+    return loc
+
+
+def cjk_instance(vf: TTFont, wght: float, wdth: float | None) -> TTFont:
+    """WenYuan at `wght` (and `wdth`), extrapolated linearly below the wght axis minimum."""
+    lo = axis(vf, "wght").minValue
     if wght >= lo:
-        return instancer.instantiateVariableFont(vf, {"wght": wght, "ital": 0})
-    font = instancer.instantiateVariableFont(vf, {"wght": lo, "ital": 0})
-    step = instancer.instantiateVariableFont(vf, {"wght": lo + EXTRAPOLATE_STEP, "ital": 0})
+        return instancer.instantiateVariableFont(vf, location(vf, wght, wdth))
+    font = instancer.instantiateVariableFont(vf, location(vf, lo, wdth))
+    step = instancer.instantiateVariableFont(vf, location(vf, lo + EXTRAPOLATE_STEP, wdth))
     t = (wght - lo) / EXTRAPOLATE_STEP
     glyf, step_glyf = font["glyf"], step["glyf"]
     for name in font.getGlyphOrder():
@@ -247,13 +335,13 @@ def cjk_instance(vf: TTFont, wght: float) -> TTFont:
     return font
 
 
-def calibrate_wght(probe: TTFont, target_ink: float) -> float:
+def calibrate_wght(probe: TTFont, target_ink: float, wdth: float | None) -> float:
     """WenYuan wght whose mean GRAY_CJK ink reaches `target_ink`, clamped to the reachable range."""
-    axis = wght_axis(probe)
-    lo, hi = axis.minValue - EXTRAPOLATE_LIMIT, axis.maxValue
+    wght = axis(probe, "wght")
+    lo, hi = wght.minValue - EXTRAPOLATE_LIMIT, wght.maxValue
 
-    def probe_ink(wght: float) -> float:
-        return mean_ink(cjk_instance(probe, wght), GRAY_CJK)
+    def probe_ink(value: float) -> float:
+        return mean_ink(cjk_instance(probe, value, wdth), GRAY_CJK)
 
     if probe_ink(lo) >= target_ink:
         return lo
@@ -286,6 +374,14 @@ def contour_center_x(contour: list) -> float:
     return (min(xs) + max(xs)) / 2
 
 
+def transformed(ops: list, matrix: tuple) -> object:
+    pen = TTGlyphPen(None)
+    transform = TransformPen(pen, matrix)
+    for op, args in ops:
+        getattr(transform, op)(*args)
+    return pen.glyph()
+
+
 def draw_cjk(glyph_set, src_name: str, advance: int, target: int, mode: str | None, scale: float, dy: float):
     """Decompose a WenYuan glyph and place it in a `target`-wide cell."""
     recording = DecomposingRecordingPen(glyph_set)
@@ -307,7 +403,7 @@ def draw_cjk(glyph_set, src_name: str, advance: int, target: int, mode: str | No
 
 
 class GlyphPool:
-    """Glyphs appended to `font`, the glyph set that every face of one weight shares.
+    """Glyphs appended to `font`, the glyph set that every face of one collection shares.
 
     Added outlines are deduplicated by content, so the upright and italic faces share their CJK
     glyphs and every Nerd glyph the two OpenMono Nerd masters draw alike.
@@ -344,6 +440,7 @@ class GlyphPool:
 
     def flush(self) -> None:
         order = self.font.getGlyphOrder() + [name for name, _, _ in self.pending]
+        assert len(order) <= 0xFFFF, f"{len(order)} glyphs"
         self.font.setGlyphOrder(order)
         self.glyf.setGlyphOrder(order)
         hmtx = self.font["hmtx"]
@@ -377,6 +474,94 @@ def gsub_single(font: TTFont, feature: str) -> dict[str, str]:
                     sub = sub.ExtSubTable
                 mapping.update(getattr(sub, "mapping", {}))
     return mapping
+
+
+def langsystems(table) -> list:
+    return [
+        langsys
+        for script in table.ScriptList.ScriptRecord
+        for langsys in (script.Script.DefaultLangSys, *(r.LangSys for r in script.Script.LangSysRecord))
+        if langsys is not None
+    ]
+
+
+def append_lookups(table, lookups: list) -> int:
+    """Append `lookups` to a GSUB table; returns the index of the first."""
+    first = len(table.LookupList.Lookup)
+    table.LookupList.Lookup.extend(lookups)
+    table.LookupList.LookupCount = len(table.LookupList.Lookup)
+    return first
+
+
+def add_feature(table, tag: str, indices: list[int], params=None) -> None:
+    """Run lookups `indices` under feature `tag` in every script and language system."""
+    records = table.FeatureList.FeatureRecord
+    extended: set[int] = set()
+    for record in records:
+        if record.FeatureTag == tag and id(record.Feature) not in extended:
+            extended.add(id(record.Feature))
+            record.Feature.LookupListIndex.extend(indices)
+            record.Feature.LookupCount = len(record.Feature.LookupListIndex)
+    added = None
+    for langsys in langsystems(table):
+        if any(records[i].FeatureTag == tag for i in langsys.FeatureIndex):
+            continue
+        if added is None:
+            feature = otTables.Feature()
+            feature.FeatureParams = params
+            feature.LookupListIndex = list(indices)
+            feature.LookupCount = len(indices)
+            record = otTables.FeatureRecord()
+            record.FeatureTag = tag
+            record.Feature = feature
+            records.append(record)
+            added = len(records) - 1
+        langsys.FeatureIndex.append(added)
+    # FeatureRecords stay sorted by tag, as the spec requires.
+    order = sorted(range(len(records)), key=lambda i: records[i].FeatureTag)
+    position = {old: new for new, old in enumerate(order)}
+    table.FeatureList.FeatureRecord = [records[i] for i in order]
+    table.FeatureList.FeatureCount = len(order)
+    for langsys in langsystems(table):
+        langsys.FeatureIndex = sorted(position[i] for i in langsys.FeatureIndex)
+        langsys.FeatureCount = len(langsys.FeatureIndex)
+        if langsys.ReqFeatureIndex != 0xFFFF:
+            langsys.ReqFeatureIndex = position[langsys.ReqFeatureIndex]
+
+
+def rename_glyphs(node, names: dict[str, str], glyph_id: dict[str, int], lookup_offset: int) -> None:
+    """Rename the glyphs in a GSUB subtree and shift its nested lookup indices by `lookup_offset`.
+
+    Covers what Noto Emoji uses: single, multiple and ligature substitutions and format 3 contexts.
+    """
+    if isinstance(node, list):
+        for item in node:
+            rename_glyphs(item, names, glyph_id, lookup_offset)
+        return
+    if not isinstance(node, otBase.BaseTable):
+        return
+    kind = type(node).__name__
+    if kind == "SingleSubst":
+        node.mapping = {names[a]: names[b] for a, b in node.mapping.items()}
+    elif kind == "MultipleSubst":
+        node.mapping = {names[a]: [names[b] for b in seq] for a, seq in node.mapping.items()}
+    elif kind == "LigatureSubst":
+        ligatures: dict[str, list] = {}
+        for first, ligs in node.ligatures.items():
+            for lig in ligs:
+                lig.Component = [names[g] for g in lig.Component]
+                lig.LigGlyph = names[lig.LigGlyph]
+            ligatures.setdefault(names[first], []).extend(ligs)
+        node.ligatures = ligatures
+    elif kind in ("ContextSubst", "ChainContextSubst"):
+        assert node.Format == 3, f"{kind} format {node.Format}"
+    elif kind == "Coverage":  # format 3 contexts only, so a set kept in glyph id order
+        node.glyphs = sorted({names[g] for g in node.glyphs}, key=glyph_id.__getitem__)
+    elif kind == "SubstLookupRecord":
+        node.LookupListIndex += lookup_offset
+    for value in vars(node).values():
+        if isinstance(value, (list, otBase.BaseTable)):
+            rename_glyphs(value, names, glyph_id, lookup_offset)
 
 
 def outline(font: TTFont, glyph_set, name: str) -> tuple[int, list]:
@@ -413,7 +598,7 @@ def nerd_plan(italic: bool) -> tuple[frozenset[int], frozenset[int], frozenset[i
     return frozenset(narrow), frozenset(copied), frozenset(om_cmap.keys() - nf_cmap.keys())
 
 
-def nerd_mapping(src: TTFont, pool: GlyphPool, weight: str, italic: bool) -> dict[int, str]:
+def nerd_mapping(src: TTFont, pool: GlyphPool, weight: str, italic: bool, cell: int, center_y: float) -> dict[int, str]:
     """Code points where OpenMono Nerd differs from the OpenMono style `src`, mapped into `pool`."""
     narrow, copied, _ = nerd_plan(italic)
     master = min(NERD_MASTERS, key=lambda m: abs(WEIGHTS.index(m) - WEIGHTS.index(weight)))
@@ -421,6 +606,7 @@ def nerd_mapping(src: TTFont, pool: GlyphPool, weight: str, italic: bool) -> dic
     nerd_glyphs = nerd.getGlyphSet()
     nerd_glyf = nerd["glyf"]
     nerd_cmap = nerd.getBestCmap()
+    k = cell / NORMAL_CELL
 
     cmap = src.getBestCmap()
     narrow_map = gsub_single(src, "NWID")
@@ -428,15 +614,14 @@ def nerd_mapping(src: TTFont, pool: GlyphPool, weight: str, italic: bool) -> dic
     for cp in sorted(copied):
         src_name = nerd_cmap[cp]
         glyph = nerd_glyf[src_name]
-        if glyph.isComposite():  # component names differ between the fonts
-            advance, ops = outline(nerd, nerd_glyphs, src_name)
-            pen = TTGlyphPen(None)
-            for op, args in ops:
-                getattr(pen, op)(*args)
-            glyph = pen.glyph()
-        else:  # verbatim, so the outline stays point-for-point identical
+        if k == 1 and not glyph.isComposite():  # verbatim, so the outline stays point-for-point identical
             glyph = copy.deepcopy(glyph)
             advance = nerd["hmtx"][src_name][0]
+        else:  # component names differ between the fonts; condensed cells scale the glyph
+            advance, ops = outline(nerd, nerd_glyphs, src_name)
+            span = any(lo <= cp <= hi for lo, hi in NERD_SPAN)
+            glyph = transformed(ops, (k, 0, 0, 1, 0, 0) if span else (k, 0, 0, k, 0, center_y * (1 - k)))
+            advance = round(advance * k)
         mapping[cp] = pool.add(src_name, glyph, advance)
     return mapping
 
@@ -478,7 +663,82 @@ def replaced_mapping(pool: GlyphPool, cjk: TTFont, view: dict[int, str], scale: 
     return mapping
 
 
-def set_names(font: TTFont, variant: Variant, weight: str, italic: bool) -> None:
+def fullwidth_quotes(pool: GlyphPool, cjk: TTFont, cell: int, scale: float, shift_y: float) -> dict[int, str]:
+    """ss01 glyphs: WenYuan's full-width curly quotes in two cells."""
+    glyph_set, cjk_cmap = cjk.getGlyphSet(), cjk.getBestCmap()
+    dy = (1 - scale) * CJK_CENTER_Y + shift_y
+    quotes = {}
+    for cp in FULLWIDTH_QUOTES:
+        src_name = cjk_cmap[cp]
+        glyph = draw_cjk(glyph_set, src_name, cjk["hmtx"][src_name][0], 2 * cell, None, scale, dy)
+        quotes[cp] = pool.add(f"uni{cp:04X}.ss01", glyph, 2 * cell)
+    return quotes
+
+
+def centered_punctuation(pool: GlyphPool, cjk: TTFont, shared_cjk: dict[int, str], cell: int, scale: float,
+                         shift_y: float) -> dict[str, str]:
+    """ss02 substitutions: CENTERED_PUNCTUATION moved to the middle of their two cells."""
+    glyph_set, cjk_cmap = cjk.getGlyphSet(), cjk.getBestCmap()
+    dy = (1 - scale) * CJK_CENTER_Y + shift_y
+    mapping = {}
+    for cp, vertical in CENTERED_PUNCTUATION.items():
+        src_name = cjk_cmap[cp]
+        glyph = draw_cjk(glyph_set, src_name, cjk["hmtx"][src_name][0], 2 * cell, None, scale, dy)
+        glyph.recalcBounds(None)
+        move_x = cell - (glyph.xMin + glyph.xMax) / 2
+        move_y = CJK_CENTER_Y + shift_y - (glyph.yMin + glyph.yMax) / 2 if vertical else 0
+        glyph.coordinates.translate((round(move_x), round(move_y)))
+        mapping[shared_cjk[cp]] = pool.add(f"{shared_cjk[cp]}.ss02", glyph, 2 * cell)
+    return mapping
+
+
+@functools.cache
+def emoji_source(wght: float) -> TTFont:
+    """Noto Emoji at `wght`, its glyphs renamed apart from the OpenMono and WenYuan ones."""
+    font = TTFont(fetch(EMOJI_VF))
+    font.setGlyphOrder([f"emoji.{name}" for name in font.getGlyphOrder()])
+    lo, hi = axis(font, "wght").minValue, axis(font, "wght").maxValue
+    return instancer.instantiateVariableFont(font, {"wght": min(max(wght, lo), hi)})
+
+
+def emoji_mapping(pool: GlyphPool, emoji: TTFont, view: dict[int, str], cell: int, center_y: float,
+                  drawn: dict[tuple[str, int], str]) -> tuple[dict[int, str], dict[str, str]]:
+    """Noto Emoji glyphs for the code points `view` lacks, and every Noto Emoji glyph's name here.
+
+    Code points `view` already maps keep their glyph, which then also starts Noto Emoji's keycap
+    and flag sequences. Noto's private-use aliases of keycaps and flags (U+FE4E5...) stay out:
+    those glyphs are reached through their sequences. `drawn` caches pooled glyphs across the
+    faces of one collection.
+    """
+    cps_of: dict[str, list[int]] = {}
+    for cp, name in emoji.getBestCmap().items():
+        if unicodedata.category(chr(cp)) != "Co":
+            cps_of.setdefault(name, []).append(cp)
+    glyph_set, hmtx = emoji.getGlyphSet(), emoji["hmtx"]
+    mapping: dict[int, str] = {}
+    names: dict[str, str] = {}
+    for name in emoji.getGlyphOrder():
+        cps = cps_of.get(name, [])
+        if name == "emoji..notdef":
+            names[name] = ".notdef"
+            continue
+        if cps and all(cp in view for cp in cps):
+            names[name] = view[cps[0]]
+            continue
+        wide = not cps or any(unicodedata.east_asian_width(chr(cp)) in "WF" for cp in cps)
+        box = 2 * cell if wide else cell
+        target = box if hmtx[name][0] else 0
+        if (name, target) not in drawn:
+            s = box / EMOJI_ADVANCE
+            _, ops = outline(emoji, glyph_set, name)
+            glyph = transformed(ops, (s, 0, 0, s, 0, center_y - EMOJI_CENTER_Y * s))
+            drawn[name, target] = pool.add(name, glyph, target)
+        names[name] = drawn[name, target]
+        mapping.update((cp, names[name]) for cp in cps if cp not in view)
+    return mapping, names
+
+
+def set_names(font: TTFont, series: Series, variant: Variant, weight: str, italic: bool) -> None:
     name_table = font["name"]
     # IDs >= 256 label OpenMono's cv01-cv04 features and stay.
     name_table.names = [n for n in name_table.names if n.nameID >= 256]
@@ -494,7 +754,7 @@ def set_names(font: TTFont, variant: Variant, weight: str, italic: bool) -> None
         2: legacy_style,
         3: f"{VERSION};{VENDOR_ID};{ps_name}",
         4: f"{variant.family} {label}",
-        5: f"Version {VERSION}; OpenMono {OPENMONO_TAG[1:]} + WenYuan Sans {WENYUAN_TAG[1:]}",
+        5: f"Version {VERSION}; OpenMono {OPENMONO_TAG[1:]} + {series.design.source} + Noto Emoji {NOTO_EMOJI_VERSION}",
         6: ps_name,
         9: DESIGNER,
         10: DESCRIPTION,
@@ -510,25 +770,58 @@ def set_names(font: TTFont, variant: Variant, weight: str, italic: bool) -> None
     name_table.setName(variant.family_zh, 16, 3, 1, 0x804)
 
 
-def make_face(data: bytes, order: list[str], src: TTFont, variant: Variant, weight: str, italic: bool,
-              mapping: dict[int, str]) -> TTFont:
-    """One face of the collection: the shared glyph set in `data`, with its own cmap and names.
+def stylistic_set(face: TTFont, tag: str):
+    """FeatureParams naming stylistic set `tag` in English and Chinese."""
+    name_table = face["name"]
+    name_id = max(n.nameID for n in name_table.names) + 1
+    english, chinese = FEATURE_NAMES[tag]
+    name_table.setName(english, name_id, 3, 1, 0x409)
+    name_table.setName(chinese, name_id, 3, 1, 0x804)
+    params = otTables.FeatureParamsStylisticSet()
+    params.Version = 0
+    params.UINameID = name_id
+    return params
+
+
+@dataclass
+class FacePlan:
+    mapping: dict[int, str]  # cmap additions over the OpenMono style
+    emoji_names: dict[str, str]  # Noto Emoji glyph -> glyph in this face
+    stylistic: dict[str, dict[str, str]]  # ssXX -> single substitutions
+
+
+def make_face(data: bytes, order: list[str], src: TTFont, series: Series, variant: Variant, weight: str,
+              italic: bool, plan: FacePlan, emoji: TTFont) -> TTFont:
+    """One face of the collection: the shared glyph set in `data`, with its own cmap, names and layout.
 
     The glyph tables stay as the raw bytes in `data`, so the collection stores them once. Italic
-    faces take their layout tables and slant metadata from the italic OpenMono style `src`.
+    faces take their layout tables, hinting programs and slant metadata from the italic style `src`.
     """
     face = TTFont(BytesIO(data), recalcBBoxes=False, recalcTimestamp=False)
     face.setGlyphOrder(order)
     if italic:
-        for tag in ("GSUB", "GPOS", "GDEF", "post"):
+        for tag in ("GPOS", "GDEF", "post", "fpgm", "prep", "cvt ", "gasp"):
             face[tag] = src[tag]
+        face["GSUB"] = copy.deepcopy(src["GSUB"])
         face["head"].macStyle = src["head"].macStyle
         for attr in ("caretSlopeRise", "caretSlopeRun", "caretOffset"):
             setattr(face["hhea"], attr, getattr(src["hhea"], attr))
     face["cmap"] = copy.deepcopy(src["cmap"])
-    update_cmap(face, mapping, nerd_plan(italic)[2] if variant.nerd else frozenset())
+    update_cmap(face, plan.mapping, nerd_plan(italic)[2] if variant.nerd else frozenset())
     face["OS/2"] = copy.deepcopy(src["OS/2"])
-    set_names(face, variant, weight, italic)
+    set_names(face, series, variant, weight, italic)
+
+    gsub = face["GSUB"].table
+    lookups = copy.deepcopy(emoji["GSUB"].table.LookupList.Lookup)
+    offset = len(gsub.LookupList.Lookup)
+    rename_glyphs(lookups, plan.emoji_names, {name: i for i, name in enumerate(order)}, offset)
+    append_lookups(gsub, lookups)
+    emoji_ccmp = next(r.Feature for r in emoji["GSUB"].table.FeatureList.FeatureRecord if r.FeatureTag == "ccmp")
+    add_feature(gsub, "ccmp", [offset + i for i in emoji_ccmp.LookupListIndex])
+    for tag, substitutions in plan.stylistic.items():
+        index = append_lookups(gsub, [otl.buildLookup([otl.buildSingleSubstSubtable(substitutions)])])
+        add_feature(gsub, tag, [index], stylistic_set(face, tag))
+
     os2 = face["OS/2"]
     os2.achVendID = VENDOR_ID
     os2.recalcUnicodeRanges(face)
@@ -539,10 +832,10 @@ def make_face(data: bytes, order: list[str], src: TTFont, variant: Variant, weig
     return face
 
 
-def build_weight(weight: str, cjk: TTFont, scale: float, shift_y: float) -> Path:
-    """Write one collection holding every FACES style of `weight` over a single glyph set."""
-    union = TTFont(fetch(f"OpenMono-{weight}.ttf"))
-    italic = TTFont(fetch(f"OpenMono-{style_token(weight, True)}.ttf"))
+def build_collection(series: Series, weight: str, cjk: TTFont, emoji: TTFont, scale: float, shift_y: float) -> str:
+    """Write one collection holding every face of `series` at `weight` over a single glyph set."""
+    union = hinted(openmono_file(series.width, weight, False))
+    italic = hinted(openmono_file(series.width, weight, True))
     # Rename before any glyph table is read, so italic glyphs can sit beside the upright ones.
     italic.setGlyphOrder([name + ITALIC_SUFFIX for name in italic.getGlyphOrder()])
     sources = {False: union, True: italic}
@@ -551,67 +844,240 @@ def build_weight(weight: str, cjk: TTFont, scale: float, shift_y: float) -> Path
         pool.append(name, italic["glyf"][name], italic["hmtx"][name][0])
 
     base = {slope: font.getBestCmap() for slope, font in sources.items()}
+    cell = union["hmtx"][base[False][ord("0")]][0]
+    center_y = CJK_CENTER_Y + shift_y
+    line_center = (union["hhea"].ascent + union["hhea"].descent) / 2
     shared_cjk = cjk_mapping(pool, cjk, base[False].keys() & base[True].keys(), scale, shift_y)
-    mappings = {}
-    for variant, slope in FACES:
+    quotes = fullwidth_quotes(pool, cjk, cell, scale, shift_y)
+    centered = centered_punctuation(pool, cjk, shared_cjk, cell, scale, shift_y)
+    drawn: dict[tuple[str, int], str] = {}
+    plans = []
+    for variant, slope in series.faces:
         mapping = {cp: name for cp, name in shared_cjk.items() if cp not in base[slope]}
         if variant.nerd:
-            mapping |= nerd_mapping(sources[slope], pool, weight, slope)
+            mapping |= nerd_mapping(sources[slope], pool, weight, slope, cell, line_center)
         mapping |= replaced_mapping(pool, cjk, base[slope] | mapping, scale, shift_y)
-        mappings[variant, slope] = mapping
+        dropped = nerd_plan(slope)[2] if variant.nerd else frozenset()
+        view = {cp: name for cp, name in (base[slope] | mapping).items() if cp not in dropped}
+        emoji_map, emoji_names = emoji_mapping(pool, emoji, view, cell, center_y, drawn)
+        mapping |= emoji_map
+        stylistic = {"ss02": centered}
+        if not variant.nerd:
+            stylistic["ss01"] = {view[cp]: quotes[cp] for cp in FULLWIDTH_QUOTES}
+        plans.append(FacePlan(mapping, emoji_names, dict(sorted(stylistic.items()))))
     pool.flush()
 
     union["head"].fontRevision = float(VERSION)
-    # Unhinted TrueType: turn on smart dropout control so thin strokes keep their pixels.
-    prep = newTable("prep")
-    prep.program = ttProgram.Program()
-    prep.program.fromBytecode(SMART_DROPOUT)
-    union["prep"] = prep
+    for attr in ("maxZones", "maxTwilightPoints", "maxStorage", "maxFunctionDefs", "maxInstructionDefs",
+                 "maxStackElements", "maxSizeOfInstructions"):  # both hinting programs run on these
+        setattr(union["maxp"], attr, max(getattr(union["maxp"], attr), getattr(italic["maxp"], attr)))
     buffer = BytesIO()
     union.save(buffer)
     order = union.getGlyphOrder()
 
     collection = TTCollection()
     collection.fonts = [
-        make_face(buffer.getvalue(), order, sources[slope], variant, weight, slope, mappings[variant, slope])
-        for variant, slope in FACES
+        make_face(buffer.getvalue(), order, sources[slope], series, variant, weight, slope, plan, emoji)
+        for (variant, slope), plan in zip(series.faces, plans)
     ]
     DIST_DIR.mkdir(exist_ok=True)
-    out = DIST_DIR / f"{FILE_FAMILY}-{weight}.ttc"
+    out = series.collection(weight)
     collection.save(out)
-    print(f"  {out.relative_to(ROOT)}: {len(FACES)} faces, {len(order)} glyphs, {out.stat().st_size / 1e6:.1f} MB")
-    return out
+    result = ots.sanitize(str(out), capture_output=True)
+    if result.returncode:
+        raise SystemExit(f"{out.name}: OTS rejected it\n{result.stderr.decode()}")
+    return f"{out.relative_to(ROOT)}: {len(order)} glyphs, {out.stat().st_size / 1e6:.1f} MB, OTS passed"
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weight", choices=WEIGHTS, action="append", help="default: all weights")
-    parser.add_argument("--scale", type=float, default=CJK_SCALE, help=f"CJK scale (default {CJK_SCALE})")
-    parser.add_argument("--shift-y", type=float, default=CJK_SHIFT_Y, help=f"CJK vertical shift (default {CJK_SHIFT_Y})")
-    args = parser.parse_args()
-
-    vf = TTFont(fetch(WENYUAN_VF))
-    probe = TTFont(fetch(WENYUAN_VF))
+def build_task(series_key: str, weight: str, scale: float, shift_y: float) -> str:
+    """Calibrate the CJK weight of one collection, then build it; returns a report line."""
+    started = time.monotonic()
+    series = SERIES[series_key]
+    vf = TTFont(fetch(series.vf))
+    probe = TTFont(fetch(series.vf))
     options = subset.Options()
     options.layout_features = []
     subsetter = subset.Subsetter(options)
     subsetter.populate(unicodes=[ord(c) for c in GRAY_CJK])
     subsetter.subset(probe)
-    axis_min = wght_axis(vf).minValue
 
-    for weight in args.weight or WEIGHTS:
-        # Italic styles share the upright CJK: WenYuan CJK stays upright in italics.
-        latin_ink = mean_ink(TTFont(fetch(f"OpenMono-{weight}.ttf")), GRAY_LATIN)
-        ratio = GRAY_RATIO_AT_400 + GRAY_RATIO_PER_100 * (weight_value(weight) - 400) / 100
-        wght = calibrate_wght(probe, ratio * 2 * latin_ink / args.scale**2)
-        started = time.monotonic()
-        cjk = cjk_instance(vf, wght)
-        achieved = mean_ink(cjk, GRAY_CJK) * args.scale**2 / (2 * latin_ink)
-        print(
-            f"{weight}: gray ratio {achieved:.3f} (target {ratio:.3f}), WenYuan wght {wght:g}"
-            f"{' extrapolated' if wght < axis_min else ''}, instanced in {time.monotonic() - started:.1f}s"
-        )
-        build_weight(weight, cjk, args.scale, args.shift_y)
+    latin = TTFont(fetch(openmono_file(series.width, weight, False)))
+    cell = latin["hmtx"][latin.getBestCmap()[ord("0")]][0]
+    # Condensed series take the WenYuan Flex width whose em box keeps the normal margin in two cells.
+    wdth = 100 * cell / NORMAL_CELL if series.width else None
+    latin_ink = mean_ink(latin, GRAY_LATIN)
+    ratio = GRAY_RATIO_AT_400 + GRAY_RATIO_PER_100 * (weight_value(weight) - 400) / 100
+    wght = calibrate_wght(probe, ratio * 2 * latin_ink / scale**2, wdth)
+    cjk = cjk_instance(vf, wght, wdth)
+    achieved = mean_ink(cjk, GRAY_CJK) * scale**2 / (2 * latin_ink)
+    extrapolated = " extrapolated" if wght < axis(vf, "wght").minValue else ""
+    report = build_collection(series, weight, cjk, emoji_source(weight_value(weight)), scale, shift_y)
+    width = f", wdth {wdth:.1f}" if wdth else ""
+    return (
+        f"{series.file_family}-{weight}: gray ratio {achieved:.3f} (target {ratio:.3f}), "
+        f"wght {wght:g}{extrapolated}{width}, {time.monotonic() - started:.0f}s\n  {report}"
+    )
+
+
+# ---------------------------------------------------------------- web fonts
+
+
+def gb2312_hanzi(level: int) -> frozenset[int]:
+    """GB 2312 level 1 (the 3755 most common hanzi) or level 2 (3008 more)."""
+    rows = range(0xB0, 0xD8) if level == 1 else range(0xD8, 0xF8)
+    chars = set()
+    for row in rows:
+        for col in range(0xA1, 0xFF):
+            try:
+                chars.add(ord(bytes((row, col)).decode("gb2312")))
+            except UnicodeDecodeError:
+                pass
+    return frozenset(chars)
+
+
+def glyph_ids(face: TTFont) -> dict[int, int]:
+    """The cmap as glyph ids. The collections carry no glyph names (post format 3, as OpenMono),
+    and names read back are made up per face: they cannot tell upright from italic glyphs."""
+    return {cp: face.getGlyphID(name) for cp, name in face.getBestCmap().items()}
+
+
+def web_chunks(cmaps: list[dict[int, int]], emoji: set[int]) -> list[dict[str, set[int]]]:
+    """Per face: chunk name -> code points. Pages download only the chunks their text needs.
+
+    Chunks mapped alike in several faces (CJK, emoji, icons) come out identical, so one file
+    serves them all. Common hanzi come first: GB 2312 level 1 covers nearly all running text.
+    """
+    level1, level2 = gb2312_hanzi(1), gb2312_hanzi(2)
+    shared = {cp for cp, gid in cmaps[0].items() if all(c.get(cp) == gid for c in cmaps[1:])}
+
+    def ideograph(cp: int) -> bool:
+        return 0x3400 <= cp <= 0x9FFF or 0xF900 <= cp <= 0xFAFF
+
+    cjk = {cp for cp in shared if in_cjk_ranges(cp)}
+    common = {
+        "cjk1": {cp for cp in cjk if not ideograph(cp) or cp in level1},
+        "cjk2": {cp for cp in cjk if cp in level2},
+        "cjk3": {cp for cp in cjk if 0x4E00 <= cp < 0x7400 and cp not in level1 | level2},
+        "cjk4": {cp for cp in cjk if (0x7400 <= cp <= 0x9FFF or 0xF900 <= cp <= 0xFAFF) and cp not in level1 | level2},
+        "cjk5": {cp for cp in cjk if 0x3400 <= cp <= 0x4DBF},
+        "emoji": (shared - cjk) & emoji,
+    }
+    taken = set().union(*common.values())
+    assert len(taken) == sum(map(len, common.values())), "web chunks overlap"
+    chunks = []
+    for cmap in cmaps:
+        own = {name: cps & cmap.keys() for name, cps in common.items()}
+        rest = cmap.keys() - taken
+        own["icons"] = {cp for cp in rest if 0xE000 <= cp <= 0xF8FF or cp >= 0xF0000}
+        own["base"] = rest - own["icons"]
+        chunks.append({name: cps for name, cps in own.items() if cps})
+    return chunks
+
+
+def unicode_range(cps: set[int]) -> str:
+    ranges: list[list[int]] = []
+    for cp in sorted(cps):
+        if ranges and cp == ranges[-1][1] + 1:
+            ranges[-1][1] = cp
+        else:
+            ranges.append([cp, cp])
+    return ",".join(f"U+{a:X}" if a == b else f"U+{a:X}-{b:X}" for a, b in ranges)
+
+
+def build_web(weight: str) -> str:
+    """WOFF2 chunks and dist/web/<Family>-<Weight>.css for one weight of the default series."""
+    started = time.monotonic()
+    ttc = DEFAULT.collection(weight)
+    cmaps = [glyph_ids(TTFont(ttc, fontNumber=i)) for i in range(len(DEFAULT.faces))]
+    emoji = {cp for cp in TTFont(fetch(EMOJI_VF)).getBestCmap() if unicodedata.category(chr(cp)) != "Co"}
+    files: dict[tuple, tuple[str, int, set[int]]] = {}
+    rules: dict[str, list[str]] = {}
+    for index, ((variant, italic), chunks) in enumerate(zip(DEFAULT.faces, web_chunks(cmaps, emoji))):
+        for chunk, cps in chunks.items():
+            key = (chunk, frozenset((cp, cmaps[index][cp]) for cp in cps))
+            if key not in files:
+                files[key] = (f"{variant.ps_family}-{style_token(weight, italic)}-{chunk}.woff2", index, cps)
+            rules.setdefault(variant.ps_family, []).append(
+                f'@font-face {{ font-family: "{variant.family}"; font-style: {"italic" if italic else "normal"}; '
+                f'font-weight: {weight_value(weight)}; font-display: swap; src: url("{files[key][0]}") format("woff2"); '
+                f"unicode-range: {unicode_range(cps)}; }}"
+            )
+    WEB_DIR.mkdir(parents=True, exist_ok=True)
+    options = subset.Options()
+    options.flavor = "woff2"
+    options.layout_features = ["*"]
+    options.layout_scripts = ["*"]
+    options.name_IDs = ["*"]
+    options.name_languages = ["*"]
+    options.notdef_outline = True
+    size = 0
+    for name, index, cps in files.values():
+        font = TTFont(ttc, fontNumber=index)
+        subsetter = subset.Subsetter(options)
+        subsetter.populate(unicodes=cps)
+        subsetter.subset(font)
+        font.flavor = "woff2"
+        font.save(WEB_DIR / name)
+        size += (WEB_DIR / name).stat().st_size
+    for family, family_rules in rules.items():
+        css = WEB_DIR / f"{family}-{weight}.css"
+        css.write_text(f"/* {family} {VERSION} {weight}: SIL Open Font License 1.1 */\n" + "\n".join(family_rules) + "\n")
+    return f"dist/web/*-{weight}.css: {len(files)} WOFF2 files, {size / 1e6:.1f} MB, {time.monotonic() - started:.0f}s"
+
+
+# ---------------------------------------------------------------- release archives
+
+
+def package() -> None:
+    groups = {
+        f"WenGridMono-{VERSION}": [DEFAULT.collection(w) for w in WEIGHTS],
+        f"WenGridMonoCondensed-{VERSION}": [
+            series.collection(w) for series in SERIES.values() if series.width for w in WEIGHTS
+        ],
+        f"WenGridMonoRounded-{VERSION}": [SERIES["rounded"].collection(w) for w in WEIGHTS],
+        f"WenGridMonoWeb-{VERSION}": sorted(WEB_DIR.glob("*.css")) + sorted(WEB_DIR.glob("*.woff2")),
+    }
+    RELEASE_DIR.mkdir(parents=True, exist_ok=True)
+    for archive, files in groups.items():
+        missing = [f.name for f in files if not f.exists()]
+        if missing or not files:
+            raise SystemExit(f"{archive}: build first, missing {missing or 'all files'}")
+        out = RELEASE_DIR / f"{archive}.zip"
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for path in [ROOT / "OFL.txt", ROOT / "README.md", *files]:
+                zf.write(path, f"{archive}/{path.name}")
+        print(f"{out.relative_to(ROOT)}: {len(files)} files, {out.stat().st_size / 1e6:.1f} MB")
+
+
+def run(tasks: list[tuple], jobs: int) -> None:
+    with ProcessPoolExecutor(max_workers=jobs) as executor:
+        futures = [executor.submit(*task) for task in tasks]
+        for future in futures:
+            print(future.result(), flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("stages", nargs="*", choices=("fonts", "web", "package"), help="default: fonts")
+    parser.add_argument("--series", choices=SERIES, action="append", help="default: all series")
+    parser.add_argument("--weight", choices=WEIGHTS, action="append", help="default: all weights")
+    parser.add_argument("--jobs", type=int, default=4, help="parallel builds, about 1.5 GB each (default 4)")
+    parser.add_argument("--scale", type=float, default=CJK_SCALE, help=f"CJK scale (default {CJK_SCALE})")
+    parser.add_argument("--shift-y", type=float, default=CJK_SHIFT_Y, help=f"CJK vertical shift (default {CJK_SHIFT_Y})")
+    args = parser.parse_args()
+    weights = args.weight or WEIGHTS
+
+    stages = args.stages or ["fonts"]
+    if "fonts" in stages:
+        keys = args.series or list(SERIES)
+        # Download up front so that parallel builds never fetch the same file.
+        for file in SHA256:
+            fetch(file)
+        run([(build_task, key, weight, args.scale, args.shift_y) for key in keys for weight in weights], args.jobs)
+    if "web" in stages:
+        run([(build_web, weight) for weight in weights], args.jobs)
+    if "package" in stages:
+        package()
 
 
 if __name__ == "__main__":
