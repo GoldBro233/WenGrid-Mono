@@ -13,18 +13,21 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+import pathops
 from fontTools import subset
+from fontTools.pens.areaPen import AreaPen
 from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib.tables import ttProgram
 from fontTools.varLib import instancer
 
 ROOT = Path(__file__).resolve().parent
 SOURCE_DIR = ROOT / "sources"
 DIST_DIR = ROOT / "dist"
 
-VERSION = "0.200"
+VERSION = "0.300"
 VENDOR_ID = "NONE"
 
 OPENMONO_TAG = "v1.001"
@@ -64,7 +67,27 @@ SHA256 = {
 CJK_SCALE = 0.94
 CJK_CENTER_Y = 380
 CJK_SHIFT_Y = -20
-STEM_PROBE = "丨"  # its width is the vertical stem; matched against OpenMono's "|"
+
+# CJK weight is chosen by gray value: the mean ink of GRAY_CJK per two-cell box over the mean ink
+# of GRAY_LATIN per cell. The target ratio is a least-squares fit of Maple Mono NF CN 7.9 measured
+# with the same samples (1.168-1.282 across Thin-ExtraBold): 1.182 at Thin rising to 1.284 at Black.
+GRAY_LATIN = (
+    "constresultawaitfetchconfigvaluereturnfunctionimportfromdefselfprintlenrangeifelseforwhile"
+    "classStringNumberErrorMapfiltermapreducetruefalsenullundefinedtheandthatwithforthisisnotyou"
+)
+GRAY_CJK = (
+    "的一是不了人我在有他这为之大来以个中上们到说国和地也子时道出而要于就下得可你年生自会那后能对着事其里所去"
+    "行过家十用发天如然作方成者多日都三小军二无同么经法当起与好看学进种将还分此心前面又定见只主没公从已动现"
+    "文件配置函数返回错误输入输出数据类型变量字符串列表模块测试运行构建安装默认参数选项路径目录"
+)
+GRAY_RATIO_AT_400 = 1.220
+GRAY_RATIO_PER_100 = 0.0128
+# WenYuan's lightest master is still heavier than OpenMono Thin; below the wght axis minimum the
+# outlines are extrapolated from the minimum and minimum + EXTRAPOLATE_STEP, at most this far.
+EXTRAPOLATE_LIMIT = 150
+EXTRAPOLATE_STEP = 100
+
+SMART_DROPOUT = bytes.fromhex("b801ff85b0048d")  # PUSHW 511, SCANCTRL, PUSHB 4, SCANTYPE
 
 # Blocks taken from WenYuan Sans; code points OpenMono already maps keep the OpenMono glyph.
 CJK_RANGES = (
@@ -174,26 +197,63 @@ def fetch(file: str) -> Path:
     return path
 
 
-def stem(font: TTFont, char: str) -> int:
-    glyph = font["glyf"][font.getBestCmap()[ord(char)]]
-    return glyph.xMax - glyph.xMin
+def weight_value(weight: str) -> int:
+    return (WEIGHTS.index(weight) + 1) * 100
 
 
-def calibrate_wght(probe: TTFont, target: float) -> float:
-    """Smallest WenYuan wght whose STEM_PROBE stem reaches `target`, clamped to the wght axis."""
-    axis = next(a for a in probe["fvar"].axes if a.axisTag == "wght")
+def ink(glyph_set, name: str) -> float:
+    """Inked area of a glyph; overlapping strokes count once."""
+    recording = DecomposingRecordingPen(glyph_set)
+    glyph_set[name].draw(recording)
+    path = pathops.Path()
+    recording.replay(path.getPen())
+    path.simplify(fix_winding=True)
+    pen = AreaPen()
+    path.draw(pen)
+    return abs(pen.value)
 
-    def probe_stem(wght: float) -> int:
-        return stem(instancer.instantiateVariableFont(probe, {"wght": wght, "ital": 0}), STEM_PROBE)
 
-    lo, hi = axis.minValue, axis.maxValue
-    if probe_stem(lo) >= target:
+def mean_ink(font: TTFont, chars: str) -> float:
+    cmap, glyph_set = font.getBestCmap(), font.getGlyphSet()
+    return sum(ink(glyph_set, cmap[ord(c)]) for c in chars) / len(chars)
+
+
+def wght_axis(font: TTFont):
+    return next(a for a in font["fvar"].axes if a.axisTag == "wght")
+
+
+def cjk_instance(vf: TTFont, wght: float) -> TTFont:
+    """WenYuan Sans at `wght`, extrapolated linearly below the wght axis minimum."""
+    lo = wght_axis(vf).minValue
+    if wght >= lo:
+        return instancer.instantiateVariableFont(vf, {"wght": wght, "ital": 0})
+    font = instancer.instantiateVariableFont(vf, {"wght": lo, "ital": 0})
+    step = instancer.instantiateVariableFont(vf, {"wght": lo + EXTRAPOLATE_STEP, "ital": 0})
+    t = (wght - lo) / EXTRAPOLATE_STEP
+    glyf, step_glyf = font["glyf"], step["glyf"]
+    for name in font.getGlyphOrder():
+        glyph = glyf[name]
+        if glyph.numberOfContours > 0:  # WenYuan CJK has no composites
+            glyph.coordinates = glyph.coordinates + (step_glyf[name].coordinates - glyph.coordinates) * t
+            glyph.recalcBounds(glyf)
+    return font
+
+
+def calibrate_wght(probe: TTFont, target_ink: float) -> float:
+    """WenYuan wght whose mean GRAY_CJK ink reaches `target_ink`, clamped to the reachable range."""
+    axis = wght_axis(probe)
+    lo, hi = axis.minValue - EXTRAPOLATE_LIMIT, axis.maxValue
+
+    def probe_ink(wght: float) -> float:
+        return mean_ink(cjk_instance(probe, wght), GRAY_CJK)
+
+    if probe_ink(lo) >= target_ink:
         return lo
-    if probe_stem(hi) <= target:
+    if probe_ink(hi) <= target_ink:
         return hi
     while hi - lo > 1:
         mid = (lo + hi) / 2
-        if probe_stem(mid) < target:
+        if probe_ink(mid) < target_ink:
             lo = mid
         else:
             hi = mid
@@ -430,7 +490,15 @@ def build(variant: Variant, weight: str, italic: bool, cjk: TTFont, scale: float
     os2.achVendID = VENDOR_ID
     os2.recalcUnicodeRanges(font)
     os2.recalcCodePageRanges(font)
+    # The Latin cell, as in Maple Mono CN and OpenMono Nerd: some apps size the cell from it, and
+    # the all-glyph average (about 1120) would double it. fontbakery's xAvgCharWidth WARN is expected.
+    os2.xAvgCharWidth = font["hmtx"][font.getBestCmap()[ord("0")]][0]
     font["head"].fontRevision = float(VERSION)
+    # Unhinted TrueType: turn on smart dropout control so thin strokes keep their pixels.
+    prep = newTable("prep")
+    prep.program = ttProgram.Program()
+    prep.program.fromBytecode(SMART_DROPOUT)
+    font["prep"] = prep
 
     DIST_DIR.mkdir(exist_ok=True)
     out = DIST_DIR / f"{variant.ps_family}-{token}.ttf"
@@ -457,18 +525,21 @@ def main() -> None:
     options = subset.Options()
     options.layout_features = []
     subsetter = subset.Subsetter(options)
-    subsetter.populate(unicodes=[ord(STEM_PROBE)])
+    subsetter.populate(unicodes=[ord(c) for c in GRAY_CJK])
     subsetter.subset(probe)
+    axis_min = wght_axis(vf).minValue
 
     for weight in args.weight or WEIGHTS:
-        # Italic styles share the upright stem: WenYuan CJK stays upright in italics.
-        latin_stem = stem(TTFont(fetch(f"OpenMono-{weight}.ttf")), "|")
-        wght = calibrate_wght(probe, latin_stem / args.scale)
+        # Italic styles share the upright CJK: WenYuan CJK stays upright in italics.
+        latin_ink = mean_ink(TTFont(fetch(f"OpenMono-{weight}.ttf")), GRAY_LATIN)
+        ratio = GRAY_RATIO_AT_400 + GRAY_RATIO_PER_100 * (weight_value(weight) - 400) / 100
+        wght = calibrate_wght(probe, ratio * 2 * latin_ink / args.scale**2)
         started = time.monotonic()
-        cjk = instancer.instantiateVariableFont(vf, {"wght": wght, "ital": 0})
+        cjk = cjk_instance(vf, wght)
+        achieved = mean_ink(cjk, GRAY_CJK) * args.scale**2 / (2 * latin_ink)
         print(
-            f"{weight}: Latin stem {latin_stem}, WenYuan wght {wght:g} "
-            f"(stem {stem(cjk, STEM_PROBE)} x {args.scale:g}), instanced in {time.monotonic() - started:.1f}s"
+            f"{weight}: gray ratio {achieved:.3f} (target {ratio:.3f}), WenYuan wght {wght:g}"
+            f"{' extrapolated' if wght < axis_min else ''}, instanced in {time.monotonic() - started:.1f}s"
         )
         for variant in variants:
             for italic in (False, True):
